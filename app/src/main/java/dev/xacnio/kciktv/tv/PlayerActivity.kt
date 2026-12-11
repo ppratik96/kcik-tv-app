@@ -2232,6 +2232,7 @@ class PlayerActivity : FragmentActivity() {
         }
     }
 
+    @SuppressLint("ClickableViewAccessibility")
     private fun setupChat() {
         chatAdapter = ChatAdapter().apply {
             isAutoScrollEnabled = true
@@ -2268,7 +2269,6 @@ class PlayerActivity : FragmentActivity() {
         }
 
         // Optional touch / air-mouse drag support while in Free-Move Chat Mode
-        @SuppressLint("ClickableViewAccessibility")
         binding.chatPanel.setOnTouchListener { _, ev ->
             if (currentState != MenuState.MOVE_CHAT) return@setOnTouchListener false
             when (ev.actionMasked) {
