@@ -471,79 +471,13 @@
                 android:clipChildren="false"
                 android:clipToPadding="false">
 
-                <!-- Main Menu / Channels Browser Pill -->
-                <LinearLayout
-                    android:id="@+id/btnHudMainMenu"
-                    android:layout_width="wrap_content"
-                    android:layout_height="40dp"
-                    android:layout_marginHorizontal="5dp"
-                    android:paddingHorizontal="16dp"
-                    android:orientation="horizontal"
-                    android:gravity="center"
-                    android:background="@drawable/tv_hud_pill_bg"
-                    android:focusable="true"
-                    android:focusableInTouchMode="true"
-                    android:clickable="true"
-                    android:defaultFocusHighlightEnabled="false">
-
-                    <ImageView
-                        android:id="@+id/imgHudMainMenu"
-                        android:layout_width="17dp"
-                        android:layout_height="17dp"
-                        android:src="@drawable/ic_home"
-                        android:tint="@color/white" />
-
-                    <TextView
-                        android:id="@+id/txtHudMainMenu"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:layout_marginStart="7dp"
-                        android:text="@string/tv_hud_main_menu"
-                        android:textColor="@color/white"
-                        android:textSize="13sp"
-                        android:textStyle="bold" />
-                </LinearLayout>
-
-                <!-- -10s Rewind Pill -->
-                <LinearLayout
-                    android:id="@+id/btnHudRewind"
-                    android:layout_width="wrap_content"
-                    android:layout_height="40dp"
-                    android:layout_marginHorizontal="5dp"
-                    android:paddingHorizontal="16dp"
-                    android:orientation="horizontal"
-                    android:gravity="center"
-                    android:background="@drawable/tv_hud_pill_bg"
-                    android:focusable="true"
-                    android:focusableInTouchMode="true"
-                    android:clickable="true"
-                    android:defaultFocusHighlightEnabled="false">
-
-                    <ImageView
-                        android:id="@+id/imgHudRewind"
-                        android:layout_width="17dp"
-                        android:layout_height="17dp"
-                        android:src="@drawable/ic_replay_10"
-                        android:tint="@color/white" />
-
-                    <TextView
-                        android:id="@+id/txtHudRewind"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:layout_marginStart="7dp"
-                        android:text="@string/tv_hud_rewind_10"
-                        android:textColor="@color/white"
-                        android:textSize="13sp"
-                        android:textStyle="bold" />
-                </LinearLayout>
-
                 <!-- Play / Pause Pill (Default Focus on ▼ Down — Highlighted Neon Green) -->
                 <LinearLayout
                     android:id="@+id/btnHudPlayPause"
                     android:layout_width="wrap_content"
                     android:layout_height="40dp"
-                    android:layout_marginHorizontal="5dp"
-                    android:paddingHorizontal="18dp"
+                    android:layout_marginHorizontal="6dp"
+                    android:paddingHorizontal="20dp"
                     android:orientation="horizontal"
                     android:gravity="center"
                     android:background="@drawable/tv_hud_pill_bg"
@@ -570,46 +504,13 @@
                         android:textStyle="bold" />
                 </LinearLayout>
 
-                <!-- +10s Forward Pill -->
-                <LinearLayout
-                    android:id="@+id/btnHudForward"
-                    android:layout_width="wrap_content"
-                    android:layout_height="40dp"
-                    android:layout_marginHorizontal="5dp"
-                    android:paddingHorizontal="16dp"
-                    android:orientation="horizontal"
-                    android:gravity="center"
-                    android:background="@drawable/tv_hud_pill_bg"
-                    android:focusable="true"
-                    android:focusableInTouchMode="true"
-                    android:clickable="true"
-                    android:defaultFocusHighlightEnabled="false">
-
-                    <ImageView
-                        android:id="@+id/imgHudForward"
-                        android:layout_width="17dp"
-                        android:layout_height="17dp"
-                        android:src="@drawable/ic_forward_10"
-                        android:tint="@color/white" />
-
-                    <TextView
-                        android:id="@+id/txtHudForward"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:layout_marginStart="7dp"
-                        android:text="@string/tv_hud_forward_10"
-                        android:textColor="@color/white"
-                        android:textSize="13sp"
-                        android:textStyle="bold" />
-                </LinearLayout>
-
                 <!-- Chat: On / Chat: Off Pill -->
                 <LinearLayout
                     android:id="@+id/btnHudChatToggle"
                     android:layout_width="wrap_content"
                     android:layout_height="40dp"
-                    android:layout_marginHorizontal="5dp"
-                    android:paddingHorizontal="16dp"
+                    android:layout_marginHorizontal="6dp"
+                    android:paddingHorizontal="18dp"
                     android:orientation="horizontal"
                     android:gravity="center"
                     android:background="@drawable/tv_hud_pill_bg"
@@ -636,13 +537,13 @@
                         android:textStyle="bold" />
                 </LinearLayout>
 
-                <!-- Go Live Pill (Shown in VOD Mode or Live DVR Rewind) -->
+                <!-- Go Live Pill (Shown ONLY in VOD Mode or Live DVR Rewind) -->
                 <LinearLayout
                     android:id="@+id/btnHudGoLive"
                     android:layout_width="wrap_content"
                     android:layout_height="40dp"
-                    android:layout_marginHorizontal="5dp"
-                    android:paddingHorizontal="16dp"
+                    android:layout_marginHorizontal="6dp"
+                    android:paddingHorizontal="18dp"
                     android:orientation="horizontal"
                     android:gravity="center"
                     android:background="@drawable/tv_hud_pill_bg"
@@ -675,8 +576,8 @@
                     android:id="@+id/btnHudVods"
                     android:layout_width="wrap_content"
                     android:layout_height="40dp"
-                    android:layout_marginHorizontal="5dp"
-                    android:paddingHorizontal="16dp"
+                    android:layout_marginHorizontal="6dp"
+                    android:paddingHorizontal="18dp"
                     android:orientation="horizontal"
                     android:gravity="center"
                     android:background="@drawable/tv_hud_pill_bg"
@@ -703,13 +604,13 @@
                         android:textStyle="bold" />
                 </LinearLayout>
 
-                <!-- 1.0x Speed Pill -->
+                <!-- Unified Options Pill (Quality, Speed, Chat Style, Move & Resize Chat, Main Menu) -->
                 <LinearLayout
-                    android:id="@+id/btnHudSpeed"
+                    android:id="@+id/btnHudOptions"
                     android:layout_width="wrap_content"
                     android:layout_height="40dp"
-                    android:layout_marginHorizontal="5dp"
-                    android:paddingHorizontal="16dp"
+                    android:layout_marginHorizontal="6dp"
+                    android:paddingHorizontal="18dp"
                     android:orientation="horizontal"
                     android:gravity="center"
                     android:background="@drawable/tv_hud_pill_bg"
@@ -719,117 +620,18 @@
                     android:defaultFocusHighlightEnabled="false">
 
                     <ImageView
-                        android:id="@+id/imgHudSpeed"
+                        android:id="@+id/imgHudOptions"
                         android:layout_width="17dp"
                         android:layout_height="17dp"
-                        android:src="@drawable/ic_speed_gauge"
+                        android:src="@drawable/ic_settings"
                         android:tint="@color/white" />
 
                     <TextView
-                        android:id="@+id/txtHudSpeed"
+                        android:id="@+id/txtHudOptions"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:layout_marginStart="7dp"
-                        android:text="@string/tv_hud_speed_default"
-                        android:textColor="@color/white"
-                        android:textSize="13sp"
-                        android:textStyle="bold" />
-                </LinearLayout>
-
-                <!-- HD Quality Pill -->
-                <LinearLayout
-                    android:id="@+id/btnHudQuality"
-                    android:layout_width="wrap_content"
-                    android:layout_height="40dp"
-                    android:layout_marginHorizontal="5dp"
-                    android:paddingHorizontal="16dp"
-                    android:orientation="horizontal"
-                    android:gravity="center"
-                    android:background="@drawable/tv_hud_pill_bg"
-                    android:focusable="true"
-                    android:focusableInTouchMode="true"
-                    android:clickable="true"
-                    android:defaultFocusHighlightEnabled="false">
-
-                    <ImageView
-                        android:id="@+id/imgHudQuality"
-                        android:layout_width="17dp"
-                        android:layout_height="17dp"
-                        android:src="@drawable/ic_hd"
-                        android:tint="@color/white" />
-
-                    <TextView
-                        android:id="@+id/txtHudQuality"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:layout_marginStart="7dp"
-                        android:text="@string/tv_hud_quality"
-                        android:textColor="@color/white"
-                        android:textSize="13sp"
-                        android:textStyle="bold" />
-                </LinearLayout>
-
-                <!-- Chat Side / Style Pill -->
-                <LinearLayout
-                    android:id="@+id/btnHudChatStyle"
-                    android:layout_width="wrap_content"
-                    android:layout_height="40dp"
-                    android:layout_marginHorizontal="5dp"
-                    android:paddingHorizontal="16dp"
-                    android:orientation="horizontal"
-                    android:gravity="center"
-                    android:background="@drawable/tv_hud_pill_bg"
-                    android:focusable="true"
-                    android:focusableInTouchMode="true"
-                    android:clickable="true"
-                    android:defaultFocusHighlightEnabled="false">
-
-                    <ImageView
-                        android:id="@+id/imgHudChatStyle"
-                        android:layout_width="17dp"
-                        android:layout_height="17dp"
-                        android:src="@drawable/ic_theatre_mode"
-                        android:tint="@color/white" />
-
-                    <TextView
-                        android:id="@+id/txtHudChatStyle"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:layout_marginStart="7dp"
-                        android:text="@string/tv_quick_chat_style"
-                        android:textColor="@color/white"
-                        android:textSize="13sp"
-                        android:textStyle="bold" />
-                </LinearLayout>
-
-                <!-- Free-Move Corner Chat Pill -->
-                <LinearLayout
-                    android:id="@+id/btnHudMoveChat"
-                    android:layout_width="wrap_content"
-                    android:layout_height="40dp"
-                    android:layout_marginHorizontal="5dp"
-                    android:paddingHorizontal="16dp"
-                    android:orientation="horizontal"
-                    android:gravity="center"
-                    android:background="@drawable/tv_hud_pill_bg"
-                    android:focusable="true"
-                    android:focusableInTouchMode="true"
-                    android:clickable="true"
-                    android:defaultFocusHighlightEnabled="false">
-
-                    <ImageView
-                        android:id="@+id/imgHudMoveChat"
-                        android:layout_width="17dp"
-                        android:layout_height="17dp"
-                        android:src="@drawable/ic_move_arrows"
-                        android:tint="@color/white" />
-
-                    <TextView
-                        android:id="@+id/txtHudMoveChat"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:layout_marginStart="7dp"
-                        android:text="@string/tv_hud_move_chat"
+                        android:text="@string/tv_hud_options"
                         android:textColor="@color/white"
                         android:textSize="13sp"
                         android:textStyle="bold" />
