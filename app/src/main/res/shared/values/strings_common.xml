@@ -11,6 +11,8 @@
     <!-- TV VOD and Chat Overlay -->
     <string name="tv_quick_vods" translatable="false">VODs</string>
     <string name="tv_quick_chat_style" translatable="false">Chat Overlay</string>
+    <string name="tv_hud_move_chat" translatable="false">Move Chat</string>
+    <string name="tv_move_chat_banner" translatable="false">◀ ▲ ▼ ▶ Move Chat   •   Play/Pause Resize   •   OK / Back Done</string>
     <string name="tv_quick_back_to_live" translatable="false">Live</string>
     <string name="tv_drawer_zee_latest_vod" translatable="false">Zee — Latest VOD</string>
     <string name="tv_drawer_channel_vods" translatable="false">Channel VODs</string>

@@ -932,10 +932,28 @@ class AppPreferences(private val context: Context) {
         get() = prefs.getInt("tv_chat_overlay_opacity", 0)
         set(value) = prefs.edit().putInt("tv_chat_overlay_opacity", value.coerceIn(0, 90)).apply()
 
-    /** When true, TV chat overlay occupies the bottom-right 58% corner instead of full screen height. */
+    /** When true, TV chat overlay uses a movable corner-sized window instead of full screen height. */
     var tvChatOverlayCompactHeight: Boolean
         get() = prefs.getBoolean("tv_chat_overlay_compact_height", false)
         set(value) = prefs.edit().putBoolean("tv_chat_overlay_compact_height", value).apply()
+
+    /** Normalized horizontal position (0f = left edge, 100f = right edge) for movable corner TV chat. */
+    var tvChatCornerXPct: Float
+        get() {
+            val defaultX = if (tvChatOverlaySide == "left") 0f else 100f
+            return prefs.getFloat("tv_chat_corner_x_pct", defaultX).coerceIn(0f, 100f)
+        }
+        set(value) = prefs.edit().putFloat("tv_chat_corner_x_pct", value.coerceIn(0f, 100f)).apply()
+
+    /** Normalized vertical position (0f = top edge, 100f = bottom edge) for movable corner TV chat. */
+    var tvChatCornerYPct: Float
+        get() = prefs.getFloat("tv_chat_corner_y_pct", 100f).coerceIn(0f, 100f)
+        set(value) = prefs.edit().putFloat("tv_chat_corner_y_pct", value.coerceIn(0f, 100f)).apply()
+
+    /** Size preset for movable corner TV chat (0 = Compact, 1 = Medium, 2 = Large). */
+    var tvChatCornerSizePreset: Int
+        get() = prefs.getInt("tv_chat_corner_size_preset", 1).coerceIn(0, 2)
+        set(value) = prefs.edit().putInt("tv_chat_corner_size_preset", value.coerceIn(0, 2)).apply()
 
     /** Hides common chat bots (BotRix, KickBot, Nightbot, StreamElements) during TV VOD chat replay. */
     var tvVodHideBots: Boolean

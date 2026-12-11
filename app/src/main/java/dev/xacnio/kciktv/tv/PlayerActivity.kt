@@ -185,12 +185,14 @@ class PlayerActivity : FragmentActivity() {
     private val hideRunnable = Runnable { hideAllOverlays() }
     private val statsHandler = Handler(Looper.getMainLooper())
     
-    private enum class MenuState { NONE, INFO, QUICK_MENU, SIDEBAR, DRAWER, LOGIN, QUALITY, SEARCH, MATURE_WARNING }
+    private enum class MenuState { NONE, INFO, QUICK_MENU, SIDEBAR, DRAWER, LOGIN, QUALITY, SEARCH, MATURE_WARNING, MOVE_CHAT }
     
     // Flags
     private var lastIsMobile: Boolean? = null
     private var currentState = MenuState.NONE
     private var isChannelMenu = false
+    private var moveChatDragLastRawX = 0f
+    private var moveChatDragLastRawY = 0f
     
     private enum class ListMode { GLOBAL, FOLLOWING, SEARCH }
     private var currentListMode = ListMode.FOLLOWING
@@ -1189,6 +1191,9 @@ class PlayerActivity : FragmentActivity() {
     }
 
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (currentState == MenuState.MOVE_CHAT) {
+            return super.dispatchTouchEvent(ev)
+        }
         // Feed both gesture detectors
         scaleGestureDetector.onTouchEvent(ev)
         val handledByGesture = gestureDetector.onTouchEvent(ev)
@@ -2246,13 +2251,52 @@ class PlayerActivity : FragmentActivity() {
             binding.chatPanel.translationX = 0f
             binding.chatPanel.visibility = View.VISIBLE
         } else {
-            val sideSign = if (prefs.tvChatOverlayMode && prefs.tvChatOverlaySide == "left") -1f else 1f
             binding.chatPanel.alpha = 0f
-            binding.chatPanel.translationX = sideSign * 320f * resources.displayMetrics.density
+            binding.chatPanel.translationX = getHiddenChatSlideOffsetX()
             // Keep INVISIBLE in overlay mode so RecyclerView stays attached & laid out while hidden
             binding.chatPanel.visibility = if (prefs.tvChatOverlayMode) View.INVISIBLE else View.GONE
         }
         applyChatPanelLayoutAndStyle()
+
+        // Re-apply corner positioning once root view finishes initial measurement / resolution change
+        binding.root.addOnLayoutChangeListener { _, l, t, r, b, ol, ot, orr, ob ->
+            if ((r - l) != (orr - ol) || (b - t) != (ob - ot)) {
+                if (prefs.tvChatOverlayMode && prefs.tvChatOverlayCompactHeight) {
+                    binding.chatPanel.post { applyChatPanelLayoutAndStyle() }
+                }
+            }
+        }
+
+        // Optional touch / air-mouse drag support while in Free-Move Chat Mode
+        @SuppressLint("ClickableViewAccessibility")
+        binding.chatPanel.setOnTouchListener { _, ev ->
+            if (currentState != MenuState.MOVE_CHAT) return@setOnTouchListener false
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    moveChatDragLastRawX = ev.rawX
+                    moveChatDragLastRawY = ev.rawY
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dxPx = ev.rawX - moveChatDragLastRawX
+                    val dyPx = ev.rawY - moveChatDragLastRawY
+                    moveChatDragLastRawX = ev.rawX
+                    moveChatDragLastRawY = ev.rawY
+                    val density = resources.displayMetrics.density
+                    val screenW = (binding.root.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels)
+                    val screenH = (binding.root.height.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels)
+                    val (wPx, hPx) = getCornerChatDimensionsPx(screenH, density)
+                    val maxLeft = (screenW - wPx - (24f * density).toInt()).coerceAtLeast(1)
+                    val maxTop = (screenH - hPx - (32f * density).toInt()).coerceAtLeast(1)
+                    nudgeCornerChatPosition(
+                        dxPct = (dxPx / maxLeft.toFloat()) * 100f,
+                        dyPct = (dyPx / maxTop.toFloat()) * 100f
+                    )
+                    true
+                }
+                else -> true
+            }
+        }
         
         // Initialize WebSocket early to listen for channel events (even if chat is closed)
         setupWebSocket()
@@ -2427,7 +2471,8 @@ class PlayerActivity : FragmentActivity() {
             binding.btnHudVods,
             binding.btnHudSpeed,
             binding.btnHudQuality,
-            binding.btnHudChatStyle
+            binding.btnHudChatStyle,
+            binding.btnHudMoveChat
         )
     }
 
@@ -2539,6 +2584,9 @@ class PlayerActivity : FragmentActivity() {
             cycleTvChatOverlayPreset()
             refreshHudStateAndTimeline()
             resetHideTimer()
+        }
+        binding.btnHudMoveChat.setOnClickListener {
+            enterMoveChatMode()
         }
     }
     
@@ -3486,11 +3534,16 @@ class PlayerActivity : FragmentActivity() {
             binding.sidebarMenu.translationX = 0f
         }
         
+        val wasMoveChat = currentState == MenuState.MOVE_CHAT
+        binding.chatMoveHintBanner.visibility = View.GONE
         hideHandler.removeCallbacks(hudTickerRunnable)
         uptimeHandler.removeCallbacks(uptimeRunnable)
         binding.channelInfoOverlay.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
         currentState = MenuState.NONE
         sidebarContext = ""
+        if (wasMoveChat) {
+            applyChatPanelLayoutAndStyle()
+        }
         binding.focusSink.requestFocus()
         if (prefs.tvChatVisible && !isChatVisible && !isPipMode) {
             showChat()
@@ -4091,6 +4144,55 @@ class PlayerActivity : FragmentActivity() {
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        // Free-Move Corner Chat Mode: D-pad moves chat box anywhere on screen
+        if (currentState == MenuState.MOVE_CHAT) {
+            val repeat = event?.repeatCount ?: 0
+            val step = when {
+                repeat >= 8 -> 10f
+                repeat >= 3 -> 6f
+                else -> 4f
+            }
+            when (keyCode) {
+                KeyEvent.KEYCODE_DPAD_LEFT -> {
+                    nudgeCornerChatPosition(dxPct = -step, dyPct = 0f)
+                    return true
+                }
+                KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                    nudgeCornerChatPosition(dxPct = +step, dyPct = 0f)
+                    return true
+                }
+                KeyEvent.KEYCODE_DPAD_UP -> {
+                    nudgeCornerChatPosition(dxPct = 0f, dyPct = -step)
+                    return true
+                }
+                KeyEvent.KEYCODE_DPAD_DOWN -> {
+                    nudgeCornerChatPosition(dxPct = 0f, dyPct = +step)
+                    return true
+                }
+                KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
+                KeyEvent.KEYCODE_INFO,
+                KeyEvent.KEYCODE_MENU,
+                KeyEvent.KEYCODE_GUIDE,
+                KeyEvent.KEYCODE_PROG_RED -> {
+                    if (repeat == 0) {
+                        cycleCornerChatSize()
+                    }
+                    return true
+                }
+                KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
+                    exitMoveChatMode(showSavedToast = true)
+                    return true
+                }
+                KeyEvent.KEYCODE_BACK, KeyEvent.KEYCODE_ESCAPE -> {
+                    handleUnifiedBackPress()
+                    return true
+                }
+                KeyEvent.KEYCODE_CHANNEL_UP, KeyEvent.KEYCODE_CHANNEL_DOWN,
+                KeyEvent.KEYCODE_PAGE_UP, KeyEvent.KEYCODE_PAGE_DOWN -> return true
+            }
+            return super.onKeyDown(keyCode, event)
+        }
+
         // Isolate Drawer, Login, and Quality states from global interactions
         if (currentState == MenuState.DRAWER || currentState == MenuState.LOGIN || currentState == MenuState.QUALITY || currentState == MenuState.SEARCH || currentState == MenuState.MATURE_WARNING) {
             when (keyCode) {
@@ -4411,6 +4513,9 @@ class PlayerActivity : FragmentActivity() {
         }
 
         when (currentState) {
+            MenuState.MOVE_CHAT -> {
+                exitMoveChatMode(showSavedToast = true)
+            }
             MenuState.DRAWER -> {
                 if (binding.sidebarMenu.visibility == View.VISIBLE && sidebarContext == "channels") {
                     lastSidebarBackCloseMs = System.currentTimeMillis()
@@ -4910,10 +5015,9 @@ class PlayerActivity : FragmentActivity() {
             binding.chatRecyclerView.requestLayout()
         }
 
-        // Animation values (slide from left if floating on left edge, otherwise from right)
+        // Animation values (gentle edge nudge in free-positioned corner mode, full slide on edge panel)
         val chatWidthPx = (320f * resources.displayMetrics.density).toInt()
-        val isLeftEdge = prefs.tvChatOverlayMode && prefs.tvChatOverlaySide == "left"
-        val offscreenX = if (isLeftEdge) -chatWidthPx.toFloat() else chatWidthPx.toFloat()
+        val offscreenX = getHiddenChatSlideOffsetX()
         val targetMarginEnd = if (prefs.tvChatOverlayMode) 0 else chatWidthPx
         val currentMarginEnd = (binding.playerContainer.layoutParams as FrameLayout.LayoutParams).marginEnd
 
@@ -4979,9 +5083,7 @@ class PlayerActivity : FragmentActivity() {
 
         // Keep WebSocket / VOD / Live DVR chat streaming into chatAdapter in the background
         // so hiding & re-showing chat is instantaneous and never stalls live updates.
-        val chatWidthPx = (320f * resources.displayMetrics.density).toInt()
-        val isLeftEdge = prefs.tvChatOverlayMode && prefs.tvChatOverlaySide == "left"
-        val offscreenX = if (isLeftEdge) -chatWidthPx.toFloat() else chatWidthPx.toFloat()
+        val offscreenX = getHiddenChatSlideOffsetX()
         val currentMargin = (binding.playerContainer.layoutParams as FrameLayout.LayoutParams).marginEnd
         val hiddenVisibility = if (prefs.tvChatOverlayMode) View.INVISIBLE else View.GONE
 
@@ -5716,28 +5818,88 @@ class PlayerActivity : FragmentActivity() {
         }
     }
 
+    private fun getCornerChatDimensionsPx(screenH: Int, density: Float): Pair<Int, Int> {
+        return when (prefs.tvChatCornerSizePreset) {
+            0 -> Pair((280f * density).toInt(), (screenH * 0.40f).toInt())
+            2 -> Pair((370f * density).toInt(), (screenH * 0.72f).toInt())
+            else -> Pair((320f * density).toInt(), (screenH * 0.56f).toInt())
+        }
+    }
+
+    private fun getCornerSizeLabel(): String {
+        return when (prefs.tvChatCornerSizePreset) {
+            0 -> "Compact"
+            2 -> "Large"
+            else -> "Medium"
+        }
+    }
+
+    private fun describeCornerPositionLabel(): String {
+        val x = prefs.tvChatCornerXPct
+        val y = prefs.tvChatCornerYPct
+        return when {
+            x <= 8f && y <= 8f -> "Top-Left"
+            x >= 92f && y <= 8f -> "Top-Right"
+            x <= 8f && y >= 92f -> "Bottom-Left"
+            x >= 92f && y >= 92f -> "Bottom-Right"
+            x in 42f..58f && y in 42f..58f -> "Center"
+            else -> "${x.toInt()}%, ${y.toInt()}%"
+        }
+    }
+
+    private fun getHiddenChatSlideOffsetX(): Float {
+        val density = resources.displayMetrics.density
+        return if (prefs.tvChatOverlayMode && prefs.tvChatOverlayCompactHeight) {
+            val nudge = 48f * density
+            if (prefs.tvChatCornerXPct < 50f) -nudge else nudge
+        } else {
+            val chatWidthPx = 320f * density
+            val isLeftEdge = prefs.tvChatOverlayMode && prefs.tvChatOverlaySide == "left"
+            if (isLeftEdge) -chatWidthPx else chatWidthPx
+        }
+    }
+
     private fun applyChatPanelLayoutAndStyle() {
         val density = resources.displayMetrics.density
         val overlayMode = prefs.tvChatOverlayMode
         val compactCorner = overlayMode && prefs.tvChatOverlayCompactHeight
+        val isMoving = currentState == MenuState.MOVE_CHAT
         val isLeftEdge = overlayMode && prefs.tvChatOverlaySide == "left"
         val sideGravity = if (isLeftEdge) Gravity.START else Gravity.END
         val opacityPct = prefs.tvChatOverlayOpacity.coerceIn(0, 90)
-        val chatWidthPx = (320f * density).toInt()
+        val fullEdgeWidthPx = (320f * density).toInt()
+        val screenW = (binding.root.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels)
+            .takeIf { it > 0 } ?: (960f * density).toInt()
+        val screenH = (binding.root.height.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels)
+            .takeIf { it > 0 } ?: (540f * density).toInt()
 
         val chatLp = (binding.chatPanel.layoutParams as? FrameLayout.LayoutParams)
-            ?: FrameLayout.LayoutParams(chatWidthPx, ViewGroup.LayoutParams.MATCH_PARENT, sideGravity)
-        chatLp.width = chatWidthPx
+            ?: FrameLayout.LayoutParams(fullEdgeWidthPx, ViewGroup.LayoutParams.MATCH_PARENT, sideGravity)
         if (compactCorner) {
-            val screenH = resources.displayMetrics.heightPixels.takeIf { it > 0 } ?: (540f * density).toInt()
-            chatLp.height = (screenH * 0.58f).toInt()
-            chatLp.gravity = Gravity.BOTTOM or sideGravity
-            chatLp.bottomMargin = (20f * density).toInt()
-            chatLp.marginStart = if (isLeftEdge) (12f * density).toInt() else 0
-            chatLp.marginEnd = if (!isLeftEdge) (12f * density).toInt() else 0
+            val (cornerW, cornerH) = getCornerChatDimensionsPx(screenH, density)
+            val padX = (12f * density).toInt()
+            val padY = (16f * density).toInt()
+            val maxLeft = (screenW - cornerW - padX * 2).coerceAtLeast(0)
+            val maxTop = (screenH - cornerH - padY * 2).coerceAtLeast(0)
+            val leftPx = padX + ((prefs.tvChatCornerXPct.coerceIn(0f, 100f) / 100f) * maxLeft).toInt()
+            val topPx = padY + ((prefs.tvChatCornerYPct.coerceIn(0f, 100f) / 100f) * maxTop).toInt()
+
+            chatLp.width = cornerW
+            chatLp.height = cornerH
+            chatLp.gravity = Gravity.TOP or Gravity.START
+            chatLp.leftMargin = leftPx
+            chatLp.marginStart = leftPx
+            chatLp.topMargin = topPx
+            chatLp.rightMargin = 0
+            chatLp.marginEnd = 0
+            chatLp.bottomMargin = 0
         } else {
+            chatLp.width = fullEdgeWidthPx
             chatLp.height = ViewGroup.LayoutParams.MATCH_PARENT
             chatLp.gravity = sideGravity
+            chatLp.leftMargin = 0
+            chatLp.topMargin = 0
+            chatLp.rightMargin = 0
             chatLp.bottomMargin = 0
             chatLp.marginStart = 0
             chatLp.marginEnd = 0
@@ -5745,12 +5907,21 @@ class PlayerActivity : FragmentActivity() {
         binding.chatPanel.layoutParams = chatLp
 
         if (!isChatVisible) {
-            binding.chatPanel.translationX = if (isLeftEdge) -chatWidthPx.toFloat() else chatWidthPx.toFloat()
+            binding.chatPanel.translationX = getHiddenChatSlideOffsetX()
             binding.chatPanel.visibility = if (overlayMode) View.INVISIBLE else View.GONE
         }
 
         if (overlayMode) {
-            if (opacityPct <= 0) {
+            if (isMoving) {
+                // Highlight movable bounding box with a Kick neon-green frame while positioning
+                val previewAlpha = ((maxOf(opacityPct, 35) / 100f) * 255f).toInt().coerceIn(85, 235)
+                val gd = GradientDrawable().apply {
+                    setColor(Color.argb(previewAlpha, 8, 10, 14))
+                    cornerRadius = 16f * density
+                    setStroke((2.5f * density).toInt(), 0xFF53FC18.toInt())
+                }
+                binding.chatPanel.background = gd
+            } else if (opacityPct <= 0) {
                 binding.chatPanel.background = ColorDrawable(Color.TRANSPARENT)
             } else {
                 val alpha = ((opacityPct / 100f) * 255f).toInt().coerceIn(0, 235)
@@ -5766,7 +5937,7 @@ class PlayerActivity : FragmentActivity() {
         }
 
         val playerLp = binding.playerContainer.layoutParams as FrameLayout.LayoutParams
-        val desiredMarginEnd = if (!isChatVisible || overlayMode) 0 else chatWidthPx
+        val desiredMarginEnd = if (!isChatVisible || overlayMode) 0 else fullEdgeWidthPx
         if (playerLp.marginEnd != desiredMarginEnd) {
             playerLp.marginEnd = desiredMarginEnd
             binding.playerContainer.layoutParams = playerLp
@@ -5781,10 +5952,79 @@ class PlayerActivity : FragmentActivity() {
         }
     }
 
+    private fun updateMoveChatBannerText() {
+        val posLabel = describeCornerPositionLabel()
+        val sizeLabel = getCornerSizeLabel()
+        binding.chatMoveHintBanner.text =
+            "✥ Move Chat ($posLabel • $sizeLabel)   •   ◀ ▲ ▼ ▶ Move   •   Play/Pause Resize   •   OK / Back Done"
+    }
+
+    private fun enterMoveChatMode() {
+        // Ensure chat is visible and in movable corner-window mode
+        prefs.tvChatVisible = true
+        prefs.tvChatOverlayMode = true
+        prefs.tvChatOverlayCompactHeight = true
+
+        hideAllOverlays()
+        currentState = MenuState.MOVE_CHAT
+
+        if (!isChatVisible) {
+            showChat()
+        } else {
+            binding.chatPanel.visibility = View.VISIBLE
+            binding.chatPanel.alpha = 1f
+            binding.chatPanel.translationX = 0f
+        }
+
+        applyChatPanelLayoutAndStyle()
+        updateMoveChatBannerText()
+        val bannerBg = GradientDrawable().apply {
+            val density = resources.displayMetrics.density
+            setColor(Color.argb(230, 12, 15, 20))
+            cornerRadius = 12f * density
+            setStroke((1.5f * density).toInt(), 0xFF53FC18.toInt())
+        }
+        binding.chatMoveHintBanner.background = bannerBg
+        binding.chatMoveHintBanner.visibility = View.VISIBLE
+        binding.focusSink.requestFocus()
+    }
+
+    private fun exitMoveChatMode(showSavedToast: Boolean = false) {
+        binding.chatMoveHintBanner.visibility = View.GONE
+        currentState = MenuState.NONE
+        applyChatPanelLayoutAndStyle()
+        binding.txtChatOverlayQuick.text = currentChatOverlayShortLabel()
+        binding.txtHudChatStyle.text = currentChatOverlayShortLabel()
+        binding.focusSink.requestFocus()
+        if (showSavedToast) {
+            Toast.makeText(
+                this,
+                "Chat position saved (${describeCornerPositionLabel()} • ${getCornerSizeLabel()})",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+
+    private fun nudgeCornerChatPosition(dxPct: Float, dyPct: Float) {
+        prefs.tvChatOverlayMode = true
+        prefs.tvChatOverlayCompactHeight = true
+        prefs.tvChatCornerXPct = (prefs.tvChatCornerXPct + dxPct).coerceIn(0f, 100f)
+        prefs.tvChatCornerYPct = (prefs.tvChatCornerYPct + dyPct).coerceIn(0f, 100f)
+        prefs.tvChatOverlaySide = if (prefs.tvChatCornerXPct < 50f) "left" else "right"
+        applyChatPanelLayoutAndStyle()
+        updateMoveChatBannerText()
+    }
+
+    private fun cycleCornerChatSize() {
+        prefs.tvChatCornerSizePreset = (prefs.tvChatCornerSizePreset + 1) % 3
+        applyChatPanelLayoutAndStyle()
+        updateMoveChatBannerText()
+    }
+
     private fun currentChatOverlayShortLabel(): String {
         if (!prefs.tvChatOverlayMode) return "Side Panel"
+        if (prefs.tvChatOverlayCompactHeight) return "Corner (${describeCornerPositionLabel()})"
         val sideShort = if (prefs.tvChatOverlaySide == "left") "Left" else "Right"
-        if (prefs.tvChatOverlayCompactHeight) return "$sideShort Corner"
         if (prefs.tvChatOverlayOpacity <= 0) return "$sideShort Float"
         return "$sideShort ${prefs.tvChatOverlayOpacity}%"
     }
@@ -5821,13 +6061,11 @@ class PlayerActivity : FragmentActivity() {
                 prefs.tvChatOverlayOpacity = 35
                 label = "Chat Style: Left Overlay (35% Scrim)"
             }
-            // 4. Left Scrim -> Bottom-Right Corner
+            // 4. Left Scrim -> Movable Corner Window (at user's saved position)
             isOverlay && !isCompact && isLeft && opacity > 0 -> {
                 prefs.tvChatOverlayMode = true
                 prefs.tvChatOverlayCompactHeight = true
-                prefs.tvChatOverlaySide = "right"
-                prefs.tvChatOverlayOpacity = 35
-                label = "Chat Style: Bottom-Right Corner (35%)"
+                label = "Chat Style: Corner Window (${describeCornerPositionLabel()}) — Use 'Move Chat' to reposition"
             }
             // 5. Corner -> Side-by-Side Panel
             isOverlay && isCompact -> {
@@ -6523,13 +6761,21 @@ class PlayerActivity : FragmentActivity() {
         val modeLabel = if (prefs.tvChatOverlayMode) "Overlay on Fullscreen Video" else "Side-by-Side (Shrink Video)"
         val sideLabel = if (prefs.tvChatOverlaySide == "left") "Left Edge" else "Right Edge"
         val opacityLabel = if (prefs.tvChatOverlayOpacity <= 0) "0% (Floating Text)" else "${prefs.tvChatOverlayOpacity}%"
-        val heightLabel = if (prefs.tvChatOverlayCompactHeight) "Bottom Corner (58%)" else "Full Edge (100%)"
+        val heightLabel = if (prefs.tvChatOverlayCompactHeight) {
+            "Movable Corner Window (${describeCornerPositionLabel()})"
+        } else {
+            "Full Edge (100%)"
+        }
+        val cornerSizeLabel = getCornerSizeLabel()
         val fontSizeSp = prefs.chatTextSize.toInt()
 
         val items = listOf(
             SelectionItem("play_fav_vod", "★ Play $favLabel's Latest VOD Now"),
+            SelectionItem("move_corner_chat", "✥ Move Corner Chat Anywhere (D-Pad)"),
+            SelectionItem("corner_size", "Corner Chat Size: $cornerSizeLabel"),
+            SelectionItem("reset_corner_pos", "Reset Corner Chat Position (Bottom-Right)"),
             SelectionItem("overlay_mode", "Chat Layout: $modeLabel"),
-            SelectionItem("overlay_side", "Overlay Side: $sideLabel"),
+            SelectionItem("overlay_side", "Full-Edge Side: $sideLabel"),
             SelectionItem("overlay_opacity", "Overlay Scrim Opacity: $opacityLabel"),
             SelectionItem("overlay_height", "Overlay Area: $heightLabel"),
             SelectionItem("chat_font", "Chat Font Size: ${fontSizeSp}sp"),
@@ -6543,12 +6789,6 @@ class PlayerActivity : FragmentActivity() {
                 "vod_timestamps",
                 "Show Relative VOD Timestamps (MM:SS)",
                 isSelected = prefs.tvVodShowOffsetTimestamps,
-                showCheckbox = true
-            ),
-            SelectionItem(
-                "startup_vod",
-                "Auto-Play $favLabel's Latest VOD on App Startup",
-                isSelected = prefs.tvAutoPlayLatestVodOnStartup,
                 showCheckbox = true
             )
         )
@@ -6566,6 +6806,26 @@ class PlayerActivity : FragmentActivity() {
                     hideAllOverlays()
                     tvVodManager.playChannelLatestVod(favSlug)
                 }
+                "move_corner_chat" -> {
+                    enterMoveChatMode()
+                }
+                "corner_size" -> {
+                    prefs.tvChatOverlayMode = true
+                    prefs.tvChatOverlayCompactHeight = true
+                    prefs.tvChatCornerSizePreset = (prefs.tvChatCornerSizePreset + 1) % 3
+                    applyChatPanelLayoutAndStyle()
+                    showVodAndOverlaySettings("corner_size")
+                }
+                "reset_corner_pos" -> {
+                    prefs.tvChatOverlayMode = true
+                    prefs.tvChatOverlayCompactHeight = true
+                    prefs.tvChatCornerXPct = 100f
+                    prefs.tvChatCornerYPct = 100f
+                    prefs.tvChatOverlaySide = "right"
+                    applyChatPanelLayoutAndStyle()
+                    Toast.makeText(this, "Corner chat reset to Bottom-Right", Toast.LENGTH_SHORT).show()
+                    showVodAndOverlaySettings("reset_corner_pos")
+                }
                 "overlay_mode" -> {
                     prefs.tvChatOverlayMode = !prefs.tvChatOverlayMode
                     applyChatPanelLayoutAndStyle()
@@ -6574,6 +6834,9 @@ class PlayerActivity : FragmentActivity() {
                 "overlay_side" -> {
                     prefs.tvChatOverlaySide = if (prefs.tvChatOverlaySide == "left") "right" else "left"
                     prefs.tvChatOverlayMode = true
+                    if (prefs.tvChatOverlayCompactHeight) {
+                        prefs.tvChatCornerXPct = if (prefs.tvChatOverlaySide == "left") 0f else 100f
+                    }
                     applyChatPanelLayoutAndStyle()
                     if (isChatVisible) {
                         binding.chatPanel.translationX = 0f
@@ -6602,10 +6865,6 @@ class PlayerActivity : FragmentActivity() {
                     prefs.tvVodShowOffsetTimestamps = !prefs.tvVodShowOffsetTimestamps
                     applyChatPanelLayoutAndStyle()
                     showVodAndOverlaySettings("vod_timestamps")
-                }
-                "startup_vod" -> {
-                    prefs.tvAutoPlayLatestVodOnStartup = !prefs.tvAutoPlayLatestVodOnStartup
-                    showVodAndOverlaySettings("startup_vod")
                 }
             }
         }
