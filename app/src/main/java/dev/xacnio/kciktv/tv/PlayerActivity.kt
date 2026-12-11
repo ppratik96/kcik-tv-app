@@ -198,6 +198,7 @@ class PlayerActivity : FragmentActivity() {
     // Live DVR & Unified Smart-TV HUD State
     private var liveRealTimePlaybackUrl: String? = null
     private var liveDvrSourceUrl: String? = null
+    private var liveDvrResolvedAtMs: Long = 0L
     private var liveDvrPrefetchJob: Job? = null
     private var isInLiveDvrMode: Boolean = false
     private var pendingLiveDvrInitialRewindMs: Long = 0L
@@ -5872,6 +5873,7 @@ class PlayerActivity : FragmentActivity() {
         }
         liveRealTimePlaybackUrl = null
         liveDvrSourceUrl = null
+        liveDvrResolvedAtMs = 0L
         isInLiveDvrMode = false
         pendingLiveDvrInitialRewindMs = 0L
         liveDvrScrubBasePosMs = 0L
@@ -5890,6 +5892,7 @@ class PlayerActivity : FragmentActivity() {
                 allChannels.getOrNull(currentChannelIndex)?.slug.equals(cleanSlug, ignoreCase = true)
             ) {
                 liveDvrSourceUrl = resolved
+                liveDvrResolvedAtMs = if (resolved.isNullOrBlank()) 0L else System.currentTimeMillis()
             }
         }
     }
@@ -5960,7 +5963,10 @@ class PlayerActivity : FragmentActivity() {
         }
 
         val clampedRewind = initialRewindMs.coerceAtLeast(10_000L)
-        val cachedDvrUrl = liveDvrSourceUrl
+        val isSignedManifestExpired = (System.currentTimeMillis() - liveDvrResolvedAtMs) > 25 * 60_000L
+        val cachedDvrUrl = liveDvrSourceUrl?.takeIf {
+            it.isNotBlank() && (!it.contains("manifest.m3u8?init=") || !isSignedManifestExpired)
+        }
         if (!cachedDvrUrl.isNullOrBlank()) {
             isInLiveDvrMode = true
             pendingLiveDvrInitialRewindMs = clampedRewind
@@ -5996,6 +6002,7 @@ class PlayerActivity : FragmentActivity() {
             }
             if (!resolved.isNullOrBlank()) {
                 liveDvrSourceUrl = resolved
+                liveDvrResolvedAtMs = System.currentTimeMillis()
                 enterLiveDvrAndRewind(clampedRewind)
             } else {
                 Toast.makeText(

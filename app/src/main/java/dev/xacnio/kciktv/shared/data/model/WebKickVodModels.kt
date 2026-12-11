@@ -158,16 +158,17 @@ data class StreamPlaybackResponse(
         val creatorIdLong = videoSession?.creatorId?.toLongOrNull()
 
         val lsChannel = creatorIdLong?.let { cid ->
+            val seriesName = videoSession?.videoSeries
             ChannelVideoChannel(
                 id = cid,
                 userId = null,
-                slug = videoSession.videoSeries?.lowercase()?.replace(" ", ""),
+                slug = seriesName?.lowercase()?.replace(" ", ""),
                 playbackUrl = playbackUrl?.live?.takeIf { it.isNotBlank() },
                 vodEnabled = true,
                 subscriptionEnabled = null,
                 followersCount = null,
                 user = ChannelVideoUser(
-                    username = videoSession.videoSeries,
+                    username = seriesName,
                     profilePic = null,
                     bio = null
                 )
