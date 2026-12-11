@@ -5904,7 +5904,7 @@ class PlayerActivity : FragmentActivity() {
                     streamCreatedAtMillis = parsed
                 }
             }
-            val videos = repository.getChannelVideos(slug).getOrNull().orEmpty()
+            val videos = repository.getChannelVideos(slug, details?.id).getOrNull().orEmpty()
             val matched = videos.firstOrNull { v ->
                 (lsId != null && (v.id == lsId || v.liveStreamId == lsId)) || v.isLive == true
             } ?: return null
@@ -5912,7 +5912,7 @@ class PlayerActivity : FragmentActivity() {
             if (!matched.source.isNullOrBlank()) {
                 matched.source
             } else if (!matched.uuid.isNullOrBlank()) {
-                repository.getVideo(matched.uuid!!).getOrNull()?.source
+                repository.getVideo(matched.uuid!!, prefs.authToken).getOrNull()?.source
             } else {
                 null
             }
@@ -6372,7 +6372,7 @@ class PlayerActivity : FragmentActivity() {
 
         lifecycleScope.launch {
             val detailsResult = repository.getChannelDetails(slug)
-            val videosResult = repository.getChannelVideos(slug)
+            val videosResult = repository.getChannelVideos(slug, detailsResult.getOrNull()?.id)
             binding.sidebarLoadingBar.visibility = View.GONE
 
             // Only update sidebar if user hasn't closed or switched away from the VODs sidebar
