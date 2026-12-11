@@ -2462,17 +2462,11 @@ class PlayerActivity : FragmentActivity() {
 
     private fun getAllHudPillButtons(): List<LinearLayout> {
         return listOf(
-            binding.btnHudMainMenu,
-            binding.btnHudRewind,
             binding.btnHudPlayPause,
-            binding.btnHudForward,
             binding.btnHudChatToggle,
             binding.btnHudGoLive,
             binding.btnHudVods,
-            binding.btnHudSpeed,
-            binding.btnHudQuality,
-            binding.btnHudChatStyle,
-            binding.btnHudMoveChat
+            binding.btnHudOptions
         )
     }
 
@@ -2539,20 +2533,9 @@ class PlayerActivity : FragmentActivity() {
         }
         binding.btnStatsQuick.setOnClickListener { toggleStats() }
 
-        // Unified Smart-TV Bottom HUD Pill Listeners
-        binding.btnHudMainMenu.setOnClickListener {
-            openMainMenuAndChannels()
-        }
-        binding.btnHudRewind.setOnClickListener {
-            scrubUnifiedBy(-1, 0)
-            resetHideTimer()
-        }
+        // Simplified Smart-TV Bottom HUD Pill Listeners (4 pills Live / 5 pills VOD & DVR)
         binding.btnHudPlayPause.setOnClickListener {
             toggleUnifiedPlayPause()
-            resetHideTimer()
-        }
-        binding.btnHudForward.setOnClickListener {
-            scrubUnifiedBy(+1, 0)
             resetHideTimer()
         }
         binding.btnHudChatToggle.setOnClickListener {
@@ -2573,20 +2556,8 @@ class PlayerActivity : FragmentActivity() {
         binding.btnHudVods.setOnClickListener {
             showChannelVodsSidebar()
         }
-        binding.btnHudSpeed.setOnClickListener {
-            cyclePlaybackSpeed()
-            resetHideTimer()
-        }
-        binding.btnHudQuality.setOnClickListener {
-            toggleQualityMenu()
-        }
-        binding.btnHudChatStyle.setOnClickListener {
-            cycleTvChatOverlayPreset()
-            refreshHudStateAndTimeline()
-            resetHideTimer()
-        }
-        binding.btnHudMoveChat.setOnClickListener {
-            enterMoveChatMode()
+        binding.btnHudOptions.setOnClickListener {
+            showPlayerOptionsSidebar()
         }
     }
     
@@ -3564,7 +3535,7 @@ class PlayerActivity : FragmentActivity() {
         if (currentState == MenuState.QUALITY) {
             binding.qualityPopup.visibility = View.GONE
             currentState = MenuState.QUICK_MENU
-            binding.btnHudQuality.requestFocus()
+            binding.btnHudOptions.requestFocus()
             resetHideTimer()
             return
         }
@@ -3588,7 +3559,7 @@ class PlayerActivity : FragmentActivity() {
                 binding.qualityPopup.visibility = View.GONE
                 currentState = MenuState.QUICK_MENU
                 refreshHudStateAndTimeline()
-                binding.btnHudQuality.requestFocus()
+                binding.btnHudOptions.requestFocus()
                 resetHideTimer()
             }
         }
@@ -4544,11 +4515,15 @@ class PlayerActivity : FragmentActivity() {
                     binding.qualityPopup.visibility = View.GONE
                 }
                 currentState = MenuState.QUICK_MENU
-                binding.btnHudQuality.requestFocus()
+                binding.btnHudOptions.requestFocus()
                 resetHideTimer()
             }
             MenuState.SIDEBAR -> {
-                if (sidebarContext == "settings_vod_sub") {
+                if (sidebarContext == "player_quality") {
+                    showPlayerOptionsSidebar("quality")
+                } else if (sidebarContext == "player_options") {
+                    hideAllOverlays()
+                } else if (sidebarContext == "settings_vod_sub") {
                     showVodAndOverlaySettings()
                 } else if (sidebarContext == "settings_sub" || sidebarContext == "settings_theme" ||
                     sidebarContext == "settings_engine" || sidebarContext == "settings_background" ||
@@ -5956,7 +5931,7 @@ class PlayerActivity : FragmentActivity() {
         val posLabel = describeCornerPositionLabel()
         val sizeLabel = getCornerSizeLabel()
         binding.chatMoveHintBanner.text =
-            "✥ Move Chat ($posLabel • $sizeLabel)   •   ◀ ▲ ▼ ▶ Move   •   Play/Pause Resize   •   OK / Back Done"
+            "✥ Move Chat ($posLabel • $sizeLabel)   •   ◀ ▲ ▼ ▶ Move   •   OK / Back Done"
     }
 
     private fun enterMoveChatMode() {
@@ -5994,7 +5969,6 @@ class PlayerActivity : FragmentActivity() {
         currentState = MenuState.NONE
         applyChatPanelLayoutAndStyle()
         binding.txtChatOverlayQuick.text = currentChatOverlayShortLabel()
-        binding.txtHudChatStyle.text = currentChatOverlayShortLabel()
         binding.focusSink.requestFocus()
         if (showSavedToast) {
             Toast.makeText(
@@ -6094,7 +6068,6 @@ class PlayerActivity : FragmentActivity() {
         }
 
         binding.txtChatOverlayQuick.text = currentChatOverlayShortLabel()
-        binding.txtHudChatStyle.text = currentChatOverlayShortLabel()
         Toast.makeText(this, label, Toast.LENGTH_SHORT).show()
     }
 
@@ -6574,26 +6547,6 @@ class PlayerActivity : FragmentActivity() {
             binding.btnHudPlayPause.requestFocus()
         }
 
-        // 4. Speed Pill
-        val effectiveRate = if (tvVodManager.isVodMode || isInLiveDvrMode) currentPlaybackSpeed else 1.0f
-        binding.txtHudSpeed.text = if (effectiveRate == 1.0f || effectiveRate == 1.5f || effectiveRate == 2.0f) {
-            String.format(Locale.US, "%.1fx Speed", effectiveRate)
-        } else {
-            String.format(Locale.US, "%.2fx Speed", effectiveRate)
-        }
-
-        // 5. Quality Pill
-        val q = ivsPlayer?.quality
-        val isAutoQ = ivsPlayer?.isAutoQualityMode != false
-        binding.txtHudQuality.text = when {
-            q != null && q.height > 0 && !isAutoQ -> "${q.height}p"
-            q != null && q.height > 0 && isAutoQ -> "Auto (${q.height}p)"
-            else -> getString(R.string.tv_hud_quality)
-        }
-
-        // 6. Chat Overlay Style Pill
-        binding.txtHudChatStyle.text = currentChatOverlayShortLabel()
-
         // Re-apply focus colors so updated icons/text retain black-on-neon-green when focused
         getAllHudPillButtons().forEach { pill ->
             applyHudPillVisualState(pill, pill.hasFocus())
@@ -6605,6 +6558,149 @@ class PlayerActivity : FragmentActivity() {
                 btn.nextFocusLeftId = if (idx > 0) visibleButtons[idx - 1].id else btn.id
                 btn.nextFocusRightId = if (idx < visibleButtons.lastIndex) visibleButtons[idx + 1].id else btn.id
             }
+        }
+    }
+
+    /**
+     * Unified YouTube/Netflix-style Player Options sheet accessible from the single "Options" pill.
+     * Operates 100% with D-pad ▲ ▼ + OK + Back (no dedicated Play/Pause or Menu keys required).
+     */
+    private fun showPlayerOptionsSidebar(keepFocusId: String? = null) {
+        val q = ivsPlayer?.quality
+        val isAutoQ = ivsPlayer?.isAutoQualityMode != false
+        val qualityLabel = when {
+            q != null && q.height > 0 && !isAutoQ -> "${q.height}p"
+            q != null && q.height > 0 && isAutoQ -> "Auto (${q.height}p)"
+            else -> "Auto"
+        }
+        val effectiveRate = if (tvVodManager.isVodMode || isInLiveDvrMode) currentPlaybackSpeed else 1.0f
+        val speedLabel = if (effectiveRate == 1.0f || effectiveRate == 1.5f || effectiveRate == 2.0f) {
+            String.format(Locale.US, "%.1fx", effectiveRate)
+        } else {
+            String.format(Locale.US, "%.2fx", effectiveRate)
+        }
+        val opacityLabel = if (prefs.tvChatOverlayOpacity <= 0) "0% (Floating)" else "${prefs.tvChatOverlayOpacity}%"
+        val fontSizeSp = prefs.chatTextSize.toInt()
+
+        val items = mutableListOf<SelectionItem>()
+        items.add(SelectionItem("quality", "Quality: $qualityLabel"))
+        if (tvVodManager.isVodMode || isInLiveDvrMode) {
+            items.add(SelectionItem("speed", "Playback Speed: $speedLabel"))
+        }
+        items.add(SelectionItem("chat_style", "Chat Style: ${currentChatOverlayShortLabel()}"))
+        items.add(SelectionItem("move_chat", "✥ Move Corner Chat (◀ ▲ ▼ ▶)"))
+        items.add(SelectionItem("corner_size", "Corner Chat Size: ${getCornerSizeLabel()}"))
+        items.add(SelectionItem("chat_opacity", "Chat Background: $opacityLabel"))
+        items.add(SelectionItem("chat_font", "Chat Font Size: ${fontSizeSp}sp"))
+        items.add(SelectionItem("refresh", "Refresh Stream"))
+        items.add(
+            SelectionItem(
+                "stats",
+                "Stream Stats",
+                isSelected = isStatsVisible,
+                showCheckbox = true
+            )
+        )
+        items.add(SelectionItem("main_menu", "Browse Channels / Main Menu"))
+
+        showSidebar(
+            title = "Player Options",
+            items = items,
+            context = "player_options",
+            animate = sidebarContext != "player_options",
+            initialFocusId = keepFocusId ?: "quality"
+        ) { selected ->
+            when (selected.id) {
+                "quality" -> {
+                    showPlayerQualitySidebar()
+                }
+                "speed" -> {
+                    cyclePlaybackSpeed()
+                    showPlayerOptionsSidebar("speed")
+                }
+                "chat_style" -> {
+                    cycleTvChatOverlayPreset()
+                    showPlayerOptionsSidebar("chat_style")
+                }
+                "move_chat" -> {
+                    enterMoveChatMode()
+                }
+                "corner_size" -> {
+                    prefs.tvChatOverlayMode = true
+                    prefs.tvChatOverlayCompactHeight = true
+                    prefs.tvChatCornerSizePreset = (prefs.tvChatCornerSizePreset + 1) % 3
+                    if (!isChatVisible) {
+                        prefs.tvChatVisible = true
+                        showChat()
+                    } else {
+                        applyChatPanelLayoutAndStyle()
+                    }
+                    showPlayerOptionsSidebar("corner_size")
+                }
+                "chat_opacity" -> {
+                    val steps = listOf(0, 20, 35, 55, 75)
+                    val curIdx = steps.indexOfFirst { it >= prefs.tvChatOverlayOpacity }.let { if (it < 0) 0 else it }
+                    val nextOpacity = steps[(curIdx + 1) % steps.size]
+                    prefs.tvChatOverlayMode = true
+                    prefs.tvChatOverlayOpacity = nextOpacity
+                    applyChatPanelLayoutAndStyle()
+                    showPlayerOptionsSidebar("chat_opacity")
+                }
+                "chat_font" -> {
+                    val sizes = listOf(12, 14, 16, 18)
+                    val curIdx = sizes.indexOf(prefs.chatTextSize.toInt()).let { if (it < 0) 1 else it }
+                    prefs.chatTextSize = sizes[(curIdx + 1) % sizes.size].toFloat()
+                    applyChatPanelLayoutAndStyle()
+                    showPlayerOptionsSidebar("chat_font")
+                }
+                "refresh" -> {
+                    hideAllOverlays()
+                    if (tvVodManager.isVodMode) {
+                        val vid = tvVodManager.currentVideo
+                        val ch = tvVodManager.currentChannel
+                        val pos = ivsPlayer?.position?.coerceAtLeast(0L) ?: 0L
+                        if (vid != null && ch != null) {
+                            tvVodManager.playVod(vid, ch, explicitStartPositionMs = pos)
+                        }
+                    } else {
+                        playCurrentChannel()
+                    }
+                }
+                "stats" -> {
+                    toggleStats()
+                    showPlayerOptionsSidebar("stats")
+                }
+                "main_menu" -> {
+                    openMainMenuAndChannels()
+                }
+            }
+        }
+    }
+
+    private fun showPlayerQualitySidebar() {
+        val qList = ivsPlayer?.qualities ?: return
+        val currentQ = ivsPlayer?.quality
+        val isAuto = ivsPlayer?.isAutoQualityMode != false
+
+        val items = mutableListOf<SelectionItem>()
+        items.add(SelectionItem("auto", getString(R.string.auto), isAuto))
+        qList.toList().sortedByDescending { it.height }.forEach { q ->
+            items.add(SelectionItem(q.name, q.name.uppercase(), !isAuto && currentQ?.name == q.name, q))
+        }
+
+        showSidebar(
+            title = getString(R.string.tv_hud_quality),
+            items = items,
+            context = "player_quality",
+            animate = true,
+            initialFocusId = items.firstOrNull { it.isSelected }?.id ?: "auto"
+        ) { item ->
+            if (item.id == "auto") {
+                ivsPlayer?.setAutoQualityMode(true)
+            } else {
+                (item.payload as? Quality)?.let { ivsPlayer?.setQuality(it) }
+            }
+            showPlayerOptionsSidebar("quality")
         }
     }
 
