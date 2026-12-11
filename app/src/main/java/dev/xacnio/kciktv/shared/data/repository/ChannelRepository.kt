@@ -51,6 +51,7 @@ class ChannelRepository {
     
     companion object {
         private const val TAG = "ChannelRepository"
+        private val slugToChannelIdCache = java.util.concurrent.ConcurrentHashMap<String, Long>()
     }
     
     /**
@@ -73,9 +74,43 @@ class ChannelRepository {
         }
     }
 
-    suspend fun getChannelVideos(slug: String): Result<List<dev.xacnio.kciktv.shared.data.model.ListChannelVideo>> = withContext(Dispatchers.IO) {
+    suspend fun getChannelVideos(
+        slug: String,
+        channelIdHint: Long? = null
+    ): Result<List<dev.xacnio.kciktv.shared.data.model.ListChannelVideo>> = withContext(Dispatchers.IO) {
+        val cleanSlug = slug.trim().lowercase()
         try {
-            val response = channelService.getChannelVideos(slug)
+            // Primary path: Kick's current web.kick.com/api/v1/channels/{channelId}/videos endpoint
+            if (!dev.xacnio.kciktv.shared.data.mock.MockConfig.enabled) {
+                val resolvedChannelId = channelIdHint?.takeIf { it > 0L }
+                    ?: slugToChannelIdCache[cleanSlug]
+                    ?: try {
+                        val chResp = channelService.getChannel(cleanSlug)
+                        chResp.body()?.id?.takeIf { it > 0L }?.also { cid ->
+                            slugToChannelIdCache[cleanSlug] = cid
+                        }
+                    } catch (e: Exception) {
+                        null
+                    }
+
+                if (resolvedChannelId != null && resolvedChannelId > 0L) {
+                    slugToChannelIdCache[cleanSlug] = resolvedChannelId
+                    val v1Resp = liveStreamsService.getWebChannelVideos(resolvedChannelId)
+                    val v1Items = v1Resp.body()?.data
+                    if (v1Resp.isSuccessful && v1Items != null) {
+                        val mapped = v1Items.map { it.toListChannelVideo() }.sortedByDescending { v ->
+                            val ts = dev.xacnio.kciktv.shared.util.DateParseUtils.parseIsoDateWithMs(
+                                v.startTime ?: v.createdAt ?: v.video?.createdAt
+                            )
+                            if (ts > 0L) ts else v.id
+                        }
+                        return@withContext Result.success(mapped)
+                    }
+                }
+            }
+
+            // Fallback (mock mode or if v1 temporarily unavailable)
+            val response = channelService.getChannelVideos(cleanSlug)
             if (response.isSuccessful && response.body() != null) {
                 val sorted = response.body()!!.sortedByDescending { v ->
                     val ts = dev.xacnio.kciktv.shared.util.DateParseUtils.parseIsoDateWithMs(
@@ -92,9 +127,45 @@ class ChannelRepository {
         }
     }
 
-    suspend fun getVideo(id: String): Result<dev.xacnio.kciktv.shared.data.model.ChannelVideo> = withContext(Dispatchers.IO) {
+    suspend fun getVideo(
+        id: String,
+        authToken: String? = null
+    ): Result<dev.xacnio.kciktv.shared.data.model.ChannelVideo> = withContext(Dispatchers.IO) {
+        val cleanId = id.trim()
         try {
-            val response = channelService.getVideo(id)
+            if (!dev.xacnio.kciktv.shared.data.mock.MockConfig.enabled) {
+                val bearer = authToken?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                    if (it.startsWith("Bearer ", ignoreCase = true)) it else "Bearer $it"
+                }
+
+                var playbackResp = liveStreamsService.getStreamPlayback(videoId = cleanId, token = bearer)
+                var body = playbackResp.body()
+                var resolvedUrl = body?.resolvedVodOrDvrUrl()
+
+                // If auth token was rejected or didn't yield a URL on a public VOD, retry anonymously
+                if (bearer != null && (!playbackResp.isSuccessful || resolvedUrl.isNullOrBlank())) {
+                    val anonResp = liveStreamsService.getStreamPlayback(videoId = cleanId, token = null)
+                    if (anonResp.isSuccessful && !anonResp.body()?.resolvedVodOrDvrUrl().isNullOrBlank()) {
+                        playbackResp = anonResp
+                        body = anonResp.body()
+                        resolvedUrl = body?.resolvedVodOrDvrUrl()
+                    }
+                }
+
+                if (playbackResp.isSuccessful && body != null && !resolvedUrl.isNullOrBlank()) {
+                    return@withContext Result.success(body.toChannelVideo(cleanId))
+                }
+
+                val apiErrDetail = body?.errorData?.details ?: body?.errorData?.type
+                if (playbackResp.isSuccessful && body != null && resolvedUrl.isNullOrBlank()) {
+                    return@withContext Result.failure(
+                        Exception(apiErrDetail ?: "Subscriber-only or restricted VOD broadcast")
+                    )
+                }
+            }
+
+            // Legacy fallback
+            val response = channelService.getVideo(cleanId)
             if (response.isSuccessful && response.body() != null) {
                 Result.success(response.body()!!)
             } else {
@@ -171,7 +242,11 @@ class ChannelRepository {
         try {
             val response = channelService.getChannel(slug)
             if (response.isSuccessful && response.body() != null) {
-                Result.success(response.body()!!)
+                val body = response.body()!!
+                body.id?.takeIf { it > 0L }?.let { cid ->
+                    slugToChannelIdCache[slug.trim().lowercase()] = cid
+                }
+                Result.success(body)
             } else {
                 Result.failure(Exception("API error: ${response.code()}"))
             }

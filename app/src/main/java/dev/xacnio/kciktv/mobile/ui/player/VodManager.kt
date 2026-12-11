@@ -665,10 +665,33 @@ class VodManager(
         activity.analytics.logVodView()
 
         binding.mentionsButton.visibility = View.GONE
-        val playbackUrl = video.source
+        val directPlaybackUrl = video.source?.takeIf {
+            it.isNotBlank() && !it.contains("manifest.m3u8?init=")
+        }
+        var playbackUrl = directPlaybackUrl
 
-        if (playbackUrl != null) {
-            loadDirectUrl(playbackUrl, startPositionMs)
+        if (directPlaybackUrl != null) {
+            loadDirectUrl(directPlaybackUrl, startPositionMs)
+        } else if (!video.uuid.isNullOrBlank()) {
+            val targetUuid = video.uuid
+            lifecycleScope.launch(Dispatchers.IO) {
+                repository.getVideo(targetUuid, prefs.authToken).onSuccess { resolved ->
+                    val freshUrl = resolved.source?.takeIf { it.isNotBlank() }
+                    withContext(Dispatchers.Main) {
+                        if (freshUrl != null) {
+                            playbackUrl = freshUrl
+                            currentVideo = video.copy(source = freshUrl)
+                            loadDirectUrl(freshUrl, startPositionMs)
+                        } else {
+                            Toast.makeText(activity, activity.getString(R.string.video_url_not_found), Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }.onFailure {
+                    withContext(Dispatchers.Main) {
+                        Toast.makeText(activity, activity.getString(R.string.video_url_not_found), Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
         } else {
             Toast.makeText(activity, activity.getString(R.string.video_url_not_found), Toast.LENGTH_SHORT).show()
         }
@@ -724,9 +747,10 @@ class VodManager(
                 var finalStartTime = 0L
 
                 // 1. Try to fetch precise time from m3u8
-                if (playbackUrl != null) {
+                val hlsUrlSnapshot = playbackUrl
+                if (hlsUrlSnapshot != null) {
                     try {
-                        val hlsTime = fetchHlsStartTime(playbackUrl)
+                        val hlsTime = fetchHlsStartTime(hlsUrlSnapshot)
                         if (hlsTime != null && hlsTime > 0) {
                             Log.d(TAG, "playVideo: Found precise HLS time: $hlsTime")
                             finalStartTime = hlsTime
@@ -1093,7 +1117,7 @@ class VodManager(
     private fun watchFullVod(vodId: String, offsetSeconds: Long, fullChannel: dev.xacnio.kciktv.shared.data.model.ChannelDetailResponse? = null) {
          activity.showLoading()
          lifecycleScope.launch {
-             repository.getVideo(vodId).onSuccess { video ->
+             repository.getVideo(vodId, prefs.authToken).onSuccess { video ->
                  withContext(Dispatchers.Main) {
                       val vChannel = video.channel
                       val currentChannel = if (vChannel != null) {

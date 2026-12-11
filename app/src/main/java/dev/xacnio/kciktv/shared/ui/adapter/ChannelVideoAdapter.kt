@@ -141,11 +141,15 @@ class ChannelVideoAdapter(
         private fun formatDate(dateString: String?): String {
             if (dateString == null) return ""
             try {
-                // Try format from sample: "2026-01-22 14:18:29"
-                val sdf = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US)
-                val date = sdf.parse(dateString) ?: return ""
+                val parsedMs = dev.xacnio.kciktv.shared.util.DateParseUtils.parseIsoDate(dateString)
+                val dateMs = if (parsedMs > 0L) {
+                    parsedMs
+                } else {
+                    val sdf = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US)
+                    sdf.parse(dateString)?.time ?: return ""
+                }
                 val now = System.currentTimeMillis()
-                val diff = now - date.time
+                val diff = (now - dateMs).coerceAtLeast(0L)
                 
                 val seconds = diff / 1000
                 val minutes = seconds / 60

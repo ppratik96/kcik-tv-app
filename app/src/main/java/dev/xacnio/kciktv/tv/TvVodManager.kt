@@ -171,7 +171,7 @@ class TvVodManager(
         vodLoadJob?.cancel()
         vodLoadJob = activity.lifecycleScope.launch {
             val detailsResult = repository.getChannelDetails(cleanSlug)
-            val videosResult = repository.getChannelVideos(cleanSlug)
+            val videosResult = repository.getChannelVideos(cleanSlug, detailsResult.getOrNull()?.id)
 
             videosResult.onSuccess { videos ->
                 val latest = videos.firstOrNull()
@@ -305,16 +305,26 @@ class TvVodManager(
 
         vodLoadJob = activity.lifecycleScope.launch {
             try {
-                // 1. Resolve playable HLS (.m3u8) URL
-                var resolvedSource = video.source
+                // 1. Resolve playable HLS (.m3u8) URL via web.kick.com/api/v1/stream/{uuid}/playback
+                var resolvedSource = video.source?.takeIf {
+                    it.isNotBlank() && !it.contains("manifest.m3u8?init=")
+                }
                 var resolvedVideo = video
+                var resolveFailureReason: String? = null
 
                 val videoUuid = video.uuid
                 if (resolvedSource.isNullOrBlank() && !videoUuid.isNullOrBlank()) {
-                    repository.getVideo(videoUuid).onSuccess { fullVideo ->
-                        resolvedVideo = fullVideo
-                        resolvedSource = fullVideo.source
-                    }
+                    repository.getVideo(videoUuid, activity.prefs.authToken)
+                        .onSuccess { fullVideo ->
+                            resolvedSource = fullVideo.source
+                            resolvedVideo = video.copy(
+                                source = fullVideo.source ?: video.source,
+                                uuid = fullVideo.uuid ?: video.uuid
+                            )
+                        }
+                        .onFailure { err ->
+                            resolveFailureReason = err.message
+                        }
                 }
                 if (resolvedSource.isNullOrBlank() && video.isLive == true && channel.slug.isNotBlank()) {
                     repository.getStreamUrl(channel.slug).onSuccess { liveUrl ->
@@ -326,15 +336,20 @@ class TvVodManager(
 
                 val finalPlaybackUrl = resolvedSource
                 if (finalPlaybackUrl.isNullOrBlank()) {
+                    val errText = if (resolveFailureReason?.contains("Subscriber-only", ignoreCase = true) == true) {
+                        "This VOD is subscriber-only on Kick"
+                    } else {
+                        "VOD stream URL unavailable for this broadcast"
+                    }
                     Toast.makeText(
                         activity,
-                        "VOD stream URL unavailable for this broadcast",
+                        errText,
                         Toast.LENGTH_LONG
                     ).show()
                     return@launch
                 }
 
-                currentVideo = resolvedVideo
+                currentVideo = resolvedVideo.copy(source = finalPlaybackUrl)
 
                 // Start IVS video playback immediately on Main thread
                 withContext(Dispatchers.Main) {
