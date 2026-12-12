@@ -8,7 +8,7 @@ package dev.xacnio.kciktv.tv
 
 import android.util.Log
 import dev.xacnio.kciktv.shared.data.api.RetrofitClient
-import dev.xacnio.kciktv.shared.data.model.ChatMessage
+import dev.xacnio.kciktv.shared.data.model.ChatHistoryMessage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -270,12 +270,12 @@ class TvVodSummaryManager {
         }.awaitAll().sortedBy { it.offsetMs }
     }
 
-    private fun cleanChatMessages(raw: List<ChatMessage>): List<String> {
+    private fun cleanChatMessages(raw: List<ChatHistoryMessage>): List<String> {
         val out = mutableListOf<String>()
         for (m in raw) {
             val user = m.sender?.username?.trim().orEmpty()
             if (user.lowercase() in KNOWN_BOT_NAMES) continue
-            val content = m.content.trim()
+            val content = m.content?.trim().orEmpty()
             if (content.isEmpty() || content.startsWith("!")) continue
             val normalized = EMOTE_TAG_REGEX.replace(content, "$1")
                 .replace(Regex("\\s+"), " ")
