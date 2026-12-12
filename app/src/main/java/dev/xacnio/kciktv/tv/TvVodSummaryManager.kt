@@ -77,7 +77,19 @@ class TvVodSummaryManager {
             "bro", "nah", "yeah", "yea", "yep", "yes", "lol", "lmao", "lmaoo", "lmaooo"
         )
 
-        private val GEMINI_MODELS = listOf("gemini-2.5-flash", "gemini-2.0-flash")
+        // Best quality-to-latency split for TV:
+        // - VOD Chapters (cached once per VOD, noisy multi-hour chat): Gemini 4 Hydrogen first
+        // - Catch Me Up (interactive live popup, needs ~1-2s latency): Gemini 3 Flash first
+        private val VOD_CHAPTER_MODELS = listOf(
+            "gemini-4-hydrogen",
+            "gemini-3-flash-preview",
+            "gemini-2.5-flash"
+        )
+        private val CATCH_ME_UP_MODELS = listOf(
+            "gemini-3-flash-preview",
+            "gemini-4-hydrogen",
+            "gemini-2.5-flash"
+        )
 
         private val geminiHttpClient by lazy {
             RetrofitClient.okHttpClient.newBuilder()
@@ -432,7 +444,7 @@ class TvVodSummaryManager {
             val ts = TvVodManager.formatDurationMs(bucket.offsetMs)
             val sec = bucket.offsetMs / 1000L
             val spikeTag = if (bucket.count >= spikeThreshold) " [HYPE SPIKE]" else ""
-            val maxSamples = if (bucket.count >= spikeThreshold) 8 else 4
+            val maxSamples = if (bucket.count >= spikeThreshold) 10 else 5
             val lines = bucket.cleanedMessages.distinct().take(maxSamples).joinToString(" | ")
             digestBuilder.appendLine("[$ts | ${sec}s | ${bucket.count} msgs$spikeTag]: $lines")
         }
@@ -456,12 +468,12 @@ Rules:
   }
 - Produce 8 to 14 chronological chapters spread across the VOD (0 to ${vodDurationMs / 1000L} seconds).
 - Set "is_highlight": true on the 3-5 biggest hype spikes / funniest / most exciting moments.
-- Keep titles punchy and readable on a TV screen. Do not invent events unsupported by chat.
+- Keep titles specific and punchy for a TV screen (avoid generic labels like "Chat reacts"). Do not invent events unsupported by chat.
 
 ${digestBuilder}
         """.trimIndent()
 
-        val rawText = executeGeminiJsonRequest(apiKey, prompt, expectJson = true) ?: return null
+        val rawText = executeGeminiJsonRequest(apiKey, prompt, expectJson = true, models = VOD_CHAPTER_MODELS) ?: return null
         return try {
             val cleanJson = rawText
                 .removePrefix("```json")
@@ -521,13 +533,14 @@ Recent chat messages:
 ${messages.joinToString("\n") { "- $it" }}
         """.trimIndent()
 
-        return executeGeminiJsonRequest(apiKey, prompt, expectJson = false)?.trim()
+        return executeGeminiJsonRequest(apiKey, prompt, expectJson = false, models = CATCH_ME_UP_MODELS)?.trim()
     }
 
     private fun executeGeminiJsonRequest(
         apiKey: String,
         prompt: String,
-        expectJson: Boolean
+        expectJson: Boolean,
+        models: List<String>
     ): String? {
         val reqBodyObj = JSONObject().apply {
             put(
@@ -554,7 +567,7 @@ ${messages.joinToString("\n") { "- $it" }}
         val mediaType = "application/json; charset=utf-8".toMediaType()
         val bodyStr = reqBodyObj.toString()
 
-        for (model in GEMINI_MODELS) {
+        for (model in models) {
             try {
                 val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$apiKey"
                 val req = Request.Builder()
