@@ -84,8 +84,8 @@ class TvVodSummaryManager {
         private val EMOTE_TAG_REGEX = Regex("\\[emote:\\d+:([^\\]]+)\\]")
         private val NON_WORD_REGEX = Regex("[^a-zA-Z0-9']+")
         private val HTML_TAG_REGEX = Regex("<[^>]+>")
-        private val SUBTITLE_URI_REGEX = Regex("""URI="([^"]+)"""")
-        private val SUBTITLE_LANG_REGEX = Regex("""LANGUAGE="([^"]+)"""")
+        private val SUBTITLE_URI_REGEX = Regex("URI=\"([^\"]+)\"")
+        private val SUBTITLE_LANG_REGEX = Regex("LANGUAGE=\"([^\"]+)\"")
 
         private val KNOWN_BOT_NAMES = setOf(
             "botrix", "kickbot", "nightbot", "streamelements", "fossabot",
