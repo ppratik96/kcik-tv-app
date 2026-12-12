@@ -4531,6 +4531,7 @@ class PlayerActivity : FragmentActivity() {
             }
             MenuState.SIDEBAR -> {
                 if (sidebarContext == "vod_chapters") {
+                    hideCatchMeUpOverlay()
                     showPlayerOptionsSidebar("vod_chapters")
                 } else if (sidebarContext == "player_quality") {
                     showPlayerOptionsSidebar("quality")
@@ -6789,7 +6790,14 @@ class PlayerActivity : FragmentActivity() {
     private fun renderVodChaptersSidebar(cacheKey: String, result: VodSummaryResult) {
         val items = mutableListOf<SelectionItem>()
         if (result.overview.isNotBlank()) {
-            items.add(SelectionItem("overview_info", "📝 ${result.overview}"))
+            items.add(
+                SelectionItem(
+                    id = "overview_info",
+                    title = "📝 Stream Overview",
+                    subtitle = result.overview,
+                    multiline = true
+                )
+            )
         }
         items.add(SelectionItem("catch_me_up_now", "✨ Catch Me Up (Last 5 Min)"))
         val currentPosMs = ivsPlayer?.position?.coerceAtLeast(0L) ?: 0L
@@ -6801,20 +6809,27 @@ class PlayerActivity : FragmentActivity() {
             result.chapters.forEachIndexed { idx, ch ->
                 val ts = TvVodManager.formatDurationMs(ch.offsetMs)
                 val badge = if (ch.isHighlight) "🔥 " else ""
-                val detail = if (ch.summary.isNotBlank()) " — ${ch.summary}" else ""
                 items.add(
                     SelectionItem(
                         id = "chapter_$idx",
-                        title = "$badge[$ts] ${ch.title}$detail",
+                        title = "$badge[$ts] ${ch.title}",
+                        subtitle = ch.summary.ifBlank { null },
                         isSelected = idx == activeChapterIdx,
-                        payload = ch
+                        payload = ch,
+                        multiline = true
                     )
                 )
             }
         }
 
         if (!result.note.isNullOrBlank()) {
-            items.add(SelectionItem("note_key", "ℹ ${result.note}"))
+            items.add(
+                SelectionItem(
+                    id = "note_key",
+                    title = "ℹ ${result.note}",
+                    multiline = true
+                )
+            )
         }
         items.add(SelectionItem("refresh_chapters", "↻ Rescan & Regenerate Chapters"))
 
@@ -6832,22 +6847,51 @@ class PlayerActivity : FragmentActivity() {
             items = items,
             context = "vod_chapters",
             animate = false,
-            initialFocusId = focusId
+            initialFocusId = focusId,
+            onFocused = { focused ->
+                when {
+                    focused.id == "overview_info" && result.overview.isNotBlank() -> {
+                        showCatchMeUpOverlay(
+                            title = "📝 Stream Overview",
+                            body = result.overview,
+                            autoHideMs = 0L,
+                            forceRight = true
+                        )
+                    }
+                    focused.id.startsWith("chapter_") -> {
+                        val ch = focused.payload as? VodChapterItem
+                        if (ch != null) {
+                            val ts = TvVodManager.formatDurationMs(ch.offsetMs)
+                            val badge = if (ch.isHighlight) "🔥 " else "▶ "
+                            showCatchMeUpOverlay(
+                                title = "$badge[$ts] ${ch.title}",
+                                body = ch.summary.ifBlank { "Press OK to jump to $ts" },
+                                autoHideMs = 0L,
+                                forceRight = true
+                            )
+                        }
+                    }
+                    else -> hideCatchMeUpOverlay()
+                }
+            }
         ) { selected ->
             when {
                 selected.id == "catch_me_up_now" -> {
                     showCatchMeUpDialog()
                 }
                 selected.id == "refresh_chapters" -> {
+                    hideCatchMeUpOverlay()
                     vodSummaryManager.clearCacheFor(cacheKey)
                     showVodChaptersSidebar(forceRefresh = true)
                 }
                 selected.id == "note_key" -> {
+                    hideCatchMeUpOverlay()
                     showGeminiApiKeyDialog()
                 }
                 selected.id.startsWith("chapter_") -> {
                     val chapter = selected.payload as? VodChapterItem ?: return@showSidebar
                     val jumpTargetMs = (chapter.offsetMs - 10_000L).coerceAtLeast(0L)
+                    hideCatchMeUpOverlay()
                     hideAllOverlays()
                     tvVodManager.seekToPositionMs(jumpTargetMs)
                     Toast.makeText(
@@ -6937,18 +6981,23 @@ class PlayerActivity : FragmentActivity() {
         }
     }
 
-    private fun showCatchMeUpOverlay(title: String, body: String, autoHideMs: Long) {
+    private fun showCatchMeUpOverlay(
+        title: String,
+        body: String,
+        autoHideMs: Long,
+        forceRight: Boolean = false
+    ) {
         hideHandler.removeCallbacks(catchMeUpHideRunnable)
         val density = resources.displayMetrics.density
 
-        // Auto-dock on the opposite horizontal side of chat so it never blocks chat or center video
+        // Auto-dock on the opposite horizontal side of chat (or right side when browsing left sidebar)
         val chatOnLeft = prefs.tvChatOverlayMode && (
             (prefs.tvChatOverlayCompactHeight && prefs.tvChatCornerXPct < 50f) ||
                 (!prefs.tvChatOverlayCompactHeight && prefs.tvChatOverlaySide == "left")
             )
         val lp = (binding.catchMeUpOverlay.layoutParams as? FrameLayout.LayoutParams)
             ?: FrameLayout.LayoutParams((340f * density).toInt(), ViewGroup.LayoutParams.WRAP_CONTENT)
-        lp.gravity = Gravity.TOP or (if (chatOnLeft) Gravity.END else Gravity.START)
+        lp.gravity = Gravity.TOP or (if (forceRight || chatOnLeft) Gravity.END else Gravity.START)
         binding.catchMeUpOverlay.layoutParams = lp
 
         binding.catchMeUpOverlay.background = GradientDrawable().apply {

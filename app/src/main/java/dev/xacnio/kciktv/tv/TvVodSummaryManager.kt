@@ -117,7 +117,7 @@ class TvVodSummaryManager {
         private val geminiHttpClient by lazy {
             RetrofitClient.okHttpClient.newBuilder()
                 .connectTimeout(20, TimeUnit.SECONDS)
-                .readTimeout(45, TimeUnit.SECONDS)
+                .readTimeout(75, TimeUnit.SECONDS)
                 .writeTimeout(20, TimeUnit.SECONDS)
                 .build()
         }
@@ -161,12 +161,13 @@ class TvVodSummaryManager {
             )
         }
 
-        // Choose 36..56 evenly-spaced windows across the VOD
+        // Choose 24..76 evenly-spaced windows across the VOD for granular hourly coverage
         val bucketCount = when {
-            vodDurationMs < 20 * 60_000L -> 28
-            vodDurationMs < 90 * 60_000L -> 42
-            vodDurationMs < 4 * 3_600_000L -> 50
-            else -> 56
+            vodDurationMs < 20 * 60_000L -> 24
+            vodDurationMs < 90 * 60_000L -> 38
+            vodDurationMs < 4 * 3_600_000L -> 52
+            vodDurationMs < 7 * 3_600_000L -> 64
+            else -> 76
         }
 
         val stepMs = (vodDurationMs / bucketCount.toLong()).coerceAtLeast(15_000L)
@@ -236,7 +237,7 @@ class TvVodSummaryManager {
         val cleanKey = apiKey?.trim().orEmpty()
 
         val finalResult = if (cleanKey.isNotEmpty()) {
-            val aiResult = callGeminiForVodChapters(
+            val (aiResult, aiError) = callGeminiForVodChapters(
                 apiKey = cleanKey,
                 channelName = channelName,
                 vodTitle = vodTitle,
@@ -246,7 +247,7 @@ class TvVodSummaryManager {
                 sourcesLabel = sourcesLabel
             )
             aiResult ?: onDeviceResult.copy(
-                note = "Gemini AI unavailable — showing on-device highlights ($sourcesLabel)"
+                note = "Gemini AI unavailable (${aiError ?: "unknown error"}) — showing on-device highlights ($sourcesLabel)"
             )
         } else {
             onDeviceResult.copy(
@@ -651,21 +652,26 @@ class TvVodSummaryManager {
         val rawSpikes = sampled.filter { it.count >= spikeThreshold }
             .sortedByDescending { it.count }
 
+        val maxSpikes = when {
+            vodDurationMs >= 6 * 3_600_000L -> 16
+            vodDurationMs >= 3 * 3_600_000L -> 12
+            else -> 8
+        }
         val selectedSpikes = mutableListOf<SampledBucket>()
         for (candidate in rawSpikes) {
             if (selectedSpikes.none { abs(it.offsetMs - candidate.offsetMs) < 120_000L }) {
                 selectedSpikes.add(candidate)
             }
-            if (selectedSpikes.size >= 8) break
+            if (selectedSpikes.size >= maxSpikes) break
         }
 
         val chapters = mutableListOf<VodChapterItem>()
 
         // Always include Start
         sampled.firstOrNull { it.count > 0 || it.spokenTranscript.isNotBlank() }?.let { first ->
-            val summary = first.spokenTranscript.take(80).ifBlank {
-                val words = extractTopKeywords(first.cleanedMessages, 4)
-                if (words.isNotEmpty()) words.joinToString(", ") else vodTitle.take(40)
+            val summary = first.spokenTranscript.take(160).ifBlank {
+                val words = extractTopKeywords(first.cleanedMessages, 5)
+                if (words.isNotEmpty()) words.joinToString(", ") else vodTitle.take(80)
             }
             chapters.add(
                 VodChapterItem(
@@ -679,7 +685,7 @@ class TvVodSummaryManager {
         }
 
         // Add viewer-created clips from this broadcast first
-        matchedClips.take(5).forEach { clip ->
+        matchedClips.take(8).forEach { clip ->
             chapters.add(
                 VodChapterItem(
                     offsetMs = clip.offsetMs,
@@ -694,8 +700,8 @@ class TvVodSummaryManager {
         selectedSpikes.sortedBy { it.offsetMs }.forEach { spike ->
             if (chapters.any { abs(it.offsetMs - spike.offsetMs) < 60_000L }) return@forEach
             val words = extractTopKeywords(spike.cleanedMessages, 4)
-            val speechPreview = spike.spokenTranscript.take(75)
-            val sampleQuote = spike.cleanedMessages.firstOrNull { it.length in 10..65 }
+            val speechPreview = spike.spokenTranscript.take(160)
+            val sampleQuote = spike.cleanedMessages.firstOrNull { it.length in 10..90 }
                 ?: spike.cleanedMessages.firstOrNull().orEmpty()
             val title = if (words.isNotEmpty()) {
                 "Chat Spike • ${words.take(3).joinToString(" / ")}"
@@ -713,28 +719,43 @@ class TvVodSummaryManager {
             )
         }
 
-        // Fill in evenly-spaced timeline segments if fewer than 6 chapters exist
-        if (chapters.size < 6 && vodDurationMs >= 20 * 60_000L) {
-            val targetSegments = 6
-            val segStep = vodDurationMs / targetSegments
-            for (i in 1 until targetSegments) {
-                val targetMs = i * segStep
-                if (chapters.any { abs(it.offsetMs - targetMs) < segStep / 2 }) continue
-                val nearest = sampled.minByOrNull { abs(it.offsetMs - targetMs) } ?: continue
-                if (nearest.count == 0 && nearest.spokenTranscript.isBlank()) continue
-                val words = extractTopKeywords(nearest.cleanedMessages, 4)
-                val preview = nearest.spokenTranscript.take(75).ifBlank {
-                    nearest.cleanedMessages.firstOrNull { it.length in 10..65 }.orEmpty()
+        // Guarantee granular coverage: at least 1 segment every 45-60 min on long VODs (or every 20 min on shorter VODs)
+        if (vodDurationMs >= 20 * 60_000L) {
+            val windowMs = when {
+                vodDurationMs >= 3 * 3_600_000L -> 45 * 60_000L
+                vodDurationMs >= 90 * 60_000L -> 30 * 60_000L
+                else -> 15 * 60_000L
+            }
+            val minGapMs = (windowMs * 2L) / 3L
+            var targetMs = windowMs
+            var segNum = 1
+            while (targetMs < vodDurationMs - 5 * 60_000L) {
+                if (chapters.none { abs(it.offsetMs - targetMs) < minGapMs }) {
+                    val windowCandidates = sampled.filter {
+                        abs(it.offsetMs - targetMs) <= windowMs / 2L &&
+                            (it.count > 0 || it.spokenTranscript.isNotBlank())
+                    }
+                    val best = windowCandidates.maxByOrNull { it.count + if (it.spokenTranscript.isNotBlank()) 3 else 0 }
+                        ?: sampled.minByOrNull { abs(it.offsetMs - targetMs) }
+                    if (best != null && (best.count > 0 || best.spokenTranscript.isNotBlank())) {
+                        val words = extractTopKeywords(best.cleanedMessages, 4)
+                        val preview = best.spokenTranscript.take(160).ifBlank {
+                            best.cleanedMessages.firstOrNull { it.length in 10..90 }.orEmpty()
+                        }
+                        val hourLabel = "Hour ${(best.offsetMs / 3_600_000L) + 1}"
+                        chapters.add(
+                            VodChapterItem(
+                                offsetMs = best.offsetMs,
+                                title = if (words.isNotEmpty()) "$hourLabel • ${words.take(3).joinToString(", ")}" else "$hourLabel Segment $segNum",
+                                summary = preview,
+                                isHighlight = false,
+                                messageCount = best.count
+                            )
+                        )
+                    }
                 }
-                chapters.add(
-                    VodChapterItem(
-                        offsetMs = nearest.offsetMs,
-                        title = if (words.isNotEmpty()) words.take(3).joinToString(", ") else "Segment $i",
-                        summary = preview,
-                        isHighlight = false,
-                        messageCount = nearest.count
-                    )
-                )
+                targetMs += windowMs
+                segNum++
             }
         }
 
@@ -779,15 +800,19 @@ class TvVodSummaryManager {
         sampled: List<SampledBucket>,
         matchedClips: List<MatchedVodClip>,
         sourcesLabel: String
-    ): VodSummaryResult? {
+    ): Pair<VodSummaryResult?, String?> {
         val nonZero = sampled.map { it.count }.filter { it > 0 }.sorted()
         val median = if (nonZero.isNotEmpty()) nonZero[nonZero.size / 2] else 1
         val spikeThreshold = maxOf((median * 2.1).toInt(), 6)
 
+        val totalHours = maxOf(1, ((vodDurationMs + 3_599_999L) / 3_600_000L).toInt())
+        val minChapters = maxOf(8, (totalHours * 2).coerceAtMost(24))
+        val maxChapters = (minChapters + 6).coerceAtMost(30)
+
         val digestBuilder = StringBuilder()
         digestBuilder.appendLine("Streamer: $channelName")
         digestBuilder.appendLine("VOD Title: $vodTitle")
-        digestBuilder.appendLine("Duration: ${TvVodManager.formatDurationMs(vodDurationMs)} (${vodDurationMs / 1000L} seconds)")
+        digestBuilder.appendLine("Duration: ${TvVodManager.formatDurationMs(vodDurationMs)} (${vodDurationMs / 1000L} seconds, ~$totalHours hours)")
         digestBuilder.appendLine("Available signals: $sourcesLabel")
         digestBuilder.appendLine()
 
@@ -813,7 +838,7 @@ class TvVodSummaryManager {
                 digestBuilder.appendLine("  Speech: ${bucket.spokenTranscript}")
             }
             if (bucket.count > 0) {
-                val maxSamples = if (bucket.count >= spikeThreshold) 8 else 4
+                val maxSamples = if (bucket.count >= spikeThreshold) 7 else 4
                 val lines = bucket.cleanedMessages.distinct().take(maxSamples).joinToString(" | ")
                 digestBuilder.appendLine("  Chat: $lines")
             }
@@ -831,32 +856,62 @@ Rules:
       {
         "offset_sec": 0,
         "title": "Specific 3-6 word chapter title",
-        "summary": "1 concise sentence describing what is happening here",
+        "summary": "1-2 clear sentences describing what is happening here",
         "is_highlight": false
       }
     ]
   }
-- Produce 8 to 15 chronological chapters spread across the VOD (0 to ${vodDurationMs / 1000L} seconds).
+- Produce $minChapters to $maxChapters chronological chapters spread evenly across the ENTIRE VOD (0 to ${vodDurationMs / 1000L} seconds).
+- CRITICAL GRANULARITY RULE: You MUST include at least 1 chapter inside EVERY single hour of the broadcast (hour 1, hour 2, ..., hour $totalHours) with NO gap longer than 45-60 minutes.
 - Use the Speech transcript and Clips to identify concrete events, conversations, locations, games, or story arcs — avoid generic filler like "Chat reacts" or "Gaming moment".
-- Set "is_highlight": true on the 3-5 most exciting, funniest, or most clipped/spiked moments.
-- Keep titles and summaries punchy and easy to scan on a TV screen. Do not hallucinate events unsupported by the data.
+- Set "is_highlight": true on the 4-6 most exciting, funniest, or most clipped/spiked moments.
+- Keep titles punchy and summaries informative and easy to read on a TV screen. Do not hallucinate events unsupported by the data.
 
 ${digestBuilder}
         """.trimIndent()
 
-        val rawText = executeGeminiJsonRequest(
-            apiKey = apiKey,
-            prompt = prompt,
-            expectJson = true,
-            models = VOD_CHAPTER_MODELS
-        ) ?: return null
+        var lastError: String? = null
+        for (model in VOD_CHAPTER_MODELS) {
+            val (rawText, err) = executeSingleGeminiRequest(
+                apiKey = apiKey,
+                model = model,
+                prompt = prompt,
+                expectJson = true
+            )
+            if (rawText == null) {
+                lastError = err
+                if (err?.startsWith("HTTP 401") == true || err?.startsWith("HTTP 403") == true) {
+                    return Pair(null, err)
+                }
+                continue
+            }
+            val parsed = parseVodChaptersJson(rawText, vodDurationMs, sampled.size, sourcesLabel)
+            if (parsed != null) {
+                return Pair(parsed, null)
+            }
+            lastError = "$model invalid JSON"
+            Log.w(TAG, "Gemini $model returned unparseable chapters JSON (${rawText.length} chars): ${rawText.take(200)}")
+        }
+        return Pair(null, lastError ?: "all models failed")
+    }
 
+    private fun parseVodChaptersJson(
+        rawText: String,
+        vodDurationMs: Long,
+        sampledBuckets: Int,
+        sourcesLabel: String
+    ): VodSummaryResult? {
         return try {
-            val cleanJson = rawText
+            var cleanJson = rawText
                 .removePrefix("```json")
                 .removePrefix("```")
                 .removeSuffix("```")
                 .trim()
+            val firstBrace = cleanJson.indexOf('{')
+            val lastBrace = cleanJson.lastIndexOf('}')
+            if (firstBrace >= 0 && lastBrace > firstBrace) {
+                cleanJson = cleanJson.substring(firstBrace, lastBrace + 1)
+            }
             val root = JSONObject(cleanJson)
             val overview = root.optString("overview", "").trim()
             val arr = root.optJSONArray("chapters") ?: return null
@@ -885,7 +940,7 @@ ${digestBuilder}
                 overview = overview.ifEmpty { "AI chapters ($sourcesLabel)" },
                 chapters = chapters.sortedBy { it.offsetMs },
                 poweredByAi = true,
-                sampledBuckets = sampled.size,
+                sampledBuckets = sampledBuckets,
                 sourcesLabel = sourcesLabel
             )
         } catch (e: Exception) {
@@ -918,20 +973,27 @@ ${digestBuilder}
             messages.forEach { sb.appendLine("- $it") }
         }
 
-        return executeGeminiJsonRequest(
-            apiKey = apiKey,
-            prompt = sb.toString(),
-            expectJson = false,
-            models = CATCH_ME_UP_MODELS
-        )?.trim()
+        for (model in CATCH_ME_UP_MODELS) {
+            val (text, err) = executeSingleGeminiRequest(
+                apiKey = apiKey,
+                model = model,
+                prompt = sb.toString(),
+                expectJson = false
+            )
+            if (!text.isNullOrBlank()) return text.trim()
+            if (err?.startsWith("HTTP 401") == true || err?.startsWith("HTTP 403") == true) {
+                return null
+            }
+        }
+        return null
     }
 
-    private fun executeGeminiJsonRequest(
+    private fun executeSingleGeminiRequest(
         apiKey: String,
+        model: String,
         prompt: String,
-        expectJson: Boolean,
-        models: List<String>
-    ): String? {
+        expectJson: Boolean
+    ): Pair<String?, String?> {
         val reqBodyObj = JSONObject().apply {
             put(
                 "contents",
@@ -946,7 +1008,9 @@ ${digestBuilder}
                 "generationConfig",
                 JSONObject().apply {
                     put("temperature", 0.3)
-                    put("maxOutputTokens", if (expectJson) 1600 else 380)
+                    // Thinking models count internal thought tokens against maxOutputTokens;
+                    // use generous budgets so long 8h+ VOD chapter JSON is never truncated.
+                    put("maxOutputTokens", if (expectJson) 8192 else 1536)
                     if (expectJson) {
                         put("responseMimeType", "application/json")
                     }
@@ -957,43 +1021,41 @@ ${digestBuilder}
         val mediaType = "application/json; charset=utf-8".toMediaType()
         val bodyStr = reqBodyObj.toString()
 
-        for (model in models) {
-            try {
-                val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$apiKey"
-                val req = Request.Builder()
-                    .url(url)
-                    .post(bodyStr.toRequestBody(mediaType))
-                    .build()
+        return try {
+            val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$apiKey"
+            val req = Request.Builder()
+                .url(url)
+                .post(bodyStr.toRequestBody(mediaType))
+                .build()
 
-                geminiHttpClient.newCall(req).execute().use { resp ->
-                    val respText = resp.body?.string().orEmpty()
-                    if (!resp.isSuccessful) {
-                        Log.w(TAG, "Gemini $model HTTP ${resp.code}: ${respText.take(240)}")
-                        if (resp.code == 401 || resp.code == 403) {
-                            return null
-                        }
-                        return@use
-                    }
-                    val root = JSONObject(respText)
-                    val candidates = root.optJSONArray("candidates") ?: return@use
-                    if (candidates.length() == 0) return@use
-                    val parts = candidates.getJSONObject(0)
-                        .optJSONObject("content")
-                        ?.optJSONArray("parts")
-                        ?: return@use
-                    val sb = StringBuilder()
-                    for (i in 0 until parts.length()) {
-                        val t = parts.optJSONObject(i)?.optString("text", "").orEmpty()
-                        if (t.isNotEmpty()) sb.append(t)
-                    }
-                    val result = sb.toString().trim()
-                    if (result.isNotEmpty()) return result
+            geminiHttpClient.newCall(req).execute().use { resp ->
+                val respText = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    Log.w(TAG, "Gemini $model HTTP ${resp.code}: ${respText.take(240)}")
+                    return Pair(null, "HTTP ${resp.code} ($model)")
                 }
-            } catch (e: Exception) {
-                Log.w(TAG, "Gemini $model request error: ${e.message}")
+                val root = JSONObject(respText)
+                val candidates = root.optJSONArray("candidates") ?: return Pair(null, "$model empty candidates")
+                if (candidates.length() == 0) return Pair(null, "$model no candidates")
+                val parts = candidates.getJSONObject(0)
+                    .optJSONObject("content")
+                    ?.optJSONArray("parts")
+                    ?: return Pair(null, "$model empty parts")
+                val sb = StringBuilder()
+                for (i in 0 until parts.length()) {
+                    val part = parts.optJSONObject(i) ?: continue
+                    // Skip internal thinking parts so they never corrupt JSON or Catch Me Up text
+                    if (part.optBoolean("thought", false)) continue
+                    val t = part.optString("text", "")
+                    if (t.isNotEmpty()) sb.append(t)
+                }
+                val result = sb.toString().trim()
+                if (result.isNotEmpty()) Pair(result, null) else Pair(null, "$model blank output")
             }
+        } catch (e: Exception) {
+            Log.w(TAG, "Gemini $model request error: ${e.message}")
+            Pair(null, "$model: ${e.javaClass.simpleName}")
         }
-        return null
     }
 
     private fun formatIsoUtc(epochMs: Long): String {

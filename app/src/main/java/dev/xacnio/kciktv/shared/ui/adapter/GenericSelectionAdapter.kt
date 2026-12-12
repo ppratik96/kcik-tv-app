@@ -11,6 +11,7 @@ package dev.xacnio.kciktv.shared.ui.adapter
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.InsetDrawable
+import android.text.TextUtils
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
@@ -25,7 +26,9 @@ data class SelectionItem(
     val isSelected: Boolean = false,
     val payload: Any? = null,
     val showCheckbox: Boolean = false,
-    val isHeader: Boolean = false
+    val isHeader: Boolean = false,
+    val subtitle: String? = null,
+    val multiline: Boolean = false
 )
 
 class GenericSelectionAdapter(
@@ -44,6 +47,7 @@ class GenericSelectionAdapter(
 
     class ViewHolder(view: View) : RecyclerView.ViewHolder(view) {
         val txtName: TextView = view.findViewById(R.id.txtSettingItem)
+        val txtSubtitle: TextView? = view.findViewById(R.id.txtSettingSubtitle)
         val imgIndicator: ImageView = view.findViewById(R.id.imgIndicator)
         var currentItem: SelectionItem? = null
 
@@ -53,14 +57,18 @@ class GenericSelectionAdapter(
                 itemView.background = null
                 itemView.isFocusable = false
                 itemView.isClickable = false
-                
+
+                txtName.isSingleLine = true
+                txtName.maxLines = 1
+                txtName.ellipsize = TextUtils.TruncateAt.END
                 txtName.setTextColor(Color.parseColor("#80FFFFFF")) // Semi-transparent white
                 txtName.typeface = android.graphics.Typeface.DEFAULT_BOLD
                 txtName.textSize = 12f
                 txtName.isSelected = false
-                
+                txtSubtitle?.visibility = View.GONE
+
                 imgIndicator.visibility = View.GONE
-                
+
                 // Adjust padding for header
                 itemView.setPadding(
                     itemView.paddingLeft,
@@ -72,21 +80,40 @@ class GenericSelectionAdapter(
             }
 
             // Normal Item Styling
+            val density = itemView.resources.displayMetrics.density
+            val isMultiline = item.multiline || !item.subtitle.isNullOrBlank()
             itemView.isFocusable = true
             itemView.isClickable = true
-            itemView.setPadding(
-                (32 * itemView.resources.displayMetrics.density).toInt(),
-                (18 * itemView.resources.displayMetrics.density).toInt(),
-                (32 * itemView.resources.displayMetrics.density).toInt(),
-                (18 * itemView.resources.displayMetrics.density).toInt()
-            )
+            val hPad = ((if (isMultiline) 18 else 32) * density).toInt()
+            val vPad = ((if (isMultiline) 14 else 18) * density).toInt()
+            itemView.setPadding(hPad, vPad, hPad, vPad)
 
             val bg = GradientDrawable()
-            val density = itemView.resources.displayMetrics.density
-            bg.cornerRadius = 12f * density 
-            
-            txtName.isSelected = hasFocus
+            bg.cornerRadius = 12f * density
+
+            if (isMultiline) {
+                txtName.isSingleLine = false
+                txtName.maxLines = if (item.subtitle.isNullOrBlank()) 4 else 2
+                txtName.ellipsize = TextUtils.TruncateAt.END
+                txtName.setHorizontallyScrolling(false)
+                txtName.isSelected = false
+            } else {
+                txtName.isSingleLine = true
+                txtName.maxLines = 1
+                txtName.ellipsize = TextUtils.TruncateAt.MARQUEE
+                txtName.marqueeRepeatLimit = -1
+                txtName.setHorizontallyScrolling(true)
+                txtName.isSelected = hasFocus
+            }
             txtName.textSize = 14f
+
+            if (!item.subtitle.isNullOrBlank()) {
+                txtSubtitle?.visibility = View.VISIBLE
+                txtSubtitle?.text = item.subtitle
+                txtSubtitle?.setTextColor(if (hasFocus) Color.parseColor("#E6FFFFFF") else Color.parseColor("#B3FFFFFF"))
+            } else {
+                txtSubtitle?.visibility = View.GONE
+            }
 
             if (hasFocus) {
                 val alphaColor = (themeColor and 0x00FFFFFF) or 0x4D000000 
