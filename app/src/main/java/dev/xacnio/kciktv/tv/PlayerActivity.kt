@@ -6847,33 +6847,7 @@ class PlayerActivity : FragmentActivity() {
             items = items,
             context = "vod_chapters",
             animate = false,
-            initialFocusId = focusId,
-            onFocused = { focused ->
-                when {
-                    focused.id == "overview_info" && result.overview.isNotBlank() -> {
-                        showCatchMeUpOverlay(
-                            title = "📝 Stream Overview",
-                            body = result.overview,
-                            autoHideMs = 0L,
-                            forceRight = true
-                        )
-                    }
-                    focused.id.startsWith("chapter_") -> {
-                        val ch = focused.payload as? VodChapterItem
-                        if (ch != null) {
-                            val ts = TvVodManager.formatDurationMs(ch.offsetMs)
-                            val badge = if (ch.isHighlight) "🔥 " else "▶ "
-                            showCatchMeUpOverlay(
-                                title = "$badge[$ts] ${ch.title}",
-                                body = ch.summary.ifBlank { "Press OK to jump to $ts" },
-                                autoHideMs = 0L,
-                                forceRight = true
-                            )
-                        }
-                    }
-                    else -> hideCatchMeUpOverlay()
-                }
-            }
+            initialFocusId = focusId
         ) { selected ->
             when {
                 selected.id == "catch_me_up_now" -> {

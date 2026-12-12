@@ -39,7 +39,7 @@
             android:textColor="#CCFFFFFF"
             android:textSize="12sp"
             android:lineSpacingExtra="2dp"
-            android:maxLines="4"
+            android:maxLines="8"
             android:ellipsize="end"
             android:visibility="gone" />
     </LinearLayout>
