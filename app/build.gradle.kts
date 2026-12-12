@@ -42,8 +42,11 @@ android {
         minSdk = 23
         targetSdk = 34
         versionCode = 100 + getGitCommitCount()
-        val baseVersion = "3.2.1"
+        val baseVersion = "3.3.0"
         versionName = "$baseVersion-${getGitHash()}"
+
+        val geminiKey = (System.getenv("GEMINI_API_KEY") ?: "").replace("\\", "\\\\").replace("\"", "\\\"")
+        buildConfigField("String", "GEMINI_API_KEY", "\"$geminiKey\"")
 
         // Native RNNoise noise-suppression library (see src/main/cpp).
         externalNativeBuild {

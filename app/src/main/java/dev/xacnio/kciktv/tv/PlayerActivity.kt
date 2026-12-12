@@ -147,6 +147,7 @@ class PlayerActivity : FragmentActivity() {
     internal lateinit var prefs: AppPreferences
     internal var ivsPlayer: Player? = null
     private lateinit var tvVodManager: TvVodManager
+    private val vodSummaryManager = TvVodSummaryManager()
 
     private val isPipMode: Boolean
         get() = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.N && isInPictureInPictureMode
@@ -4519,7 +4520,9 @@ class PlayerActivity : FragmentActivity() {
                 resetHideTimer()
             }
             MenuState.SIDEBAR -> {
-                if (sidebarContext == "player_quality") {
+                if (sidebarContext == "vod_chapters") {
+                    showPlayerOptionsSidebar("vod_chapters")
+                } else if (sidebarContext == "player_quality") {
                     showPlayerOptionsSidebar("quality")
                 } else if (sidebarContext == "player_options") {
                     hideAllOverlays()
@@ -6583,6 +6586,10 @@ class PlayerActivity : FragmentActivity() {
         val fontSizeSp = prefs.chatTextSize.toInt()
 
         val items = mutableListOf<SelectionItem>()
+        if (tvVodManager.isVodMode) {
+            items.add(SelectionItem("vod_chapters", "✨ VOD Chapters & Highlights"))
+        }
+        items.add(SelectionItem("catch_me_up", "✨ Catch Me Up (Last 5 Min)"))
         items.add(SelectionItem("quality", "Quality: $qualityLabel"))
         if (tvVodManager.isVodMode || isInLiveDvrMode) {
             items.add(SelectionItem("speed", "Playback Speed: $speedLabel"))
@@ -6608,9 +6615,15 @@ class PlayerActivity : FragmentActivity() {
             items = items,
             context = "player_options",
             animate = sidebarContext != "player_options",
-            initialFocusId = keepFocusId ?: "quality"
+            initialFocusId = keepFocusId ?: items.firstOrNull()?.id
         ) { selected ->
             when (selected.id) {
+                "vod_chapters" -> {
+                    showVodChaptersSidebar()
+                }
+                "catch_me_up" -> {
+                    showCatchMeUpDialog()
+                }
                 "quality" -> {
                     showPlayerQualitySidebar()
                 }
@@ -6702,6 +6715,225 @@ class PlayerActivity : FragmentActivity() {
             }
             showPlayerOptionsSidebar("quality")
         }
+    }
+
+    private fun showVodChaptersSidebar(forceRefresh: Boolean = false) {
+        if (!tvVodManager.isVodMode) {
+            Toast.makeText(this, "Open a VOD to browse chapters & highlights", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val video = tvVodManager.currentVideo
+        val channel = tvVodManager.currentChannel
+        val cacheKey = video?.uuid ?: video?.id?.toString() ?: channel?.slug ?: "vod"
+        val channelId = tvVodManager.currentVodChannelId.takeIf { it > 0L }
+            ?: channel?.id?.toLongOrNull() ?: 0L
+        val startEpochMs = tvVodManager.vodStartTimeMillis
+        val durationMs = ivsPlayer?.duration?.takeIf { it > 0L } ?: (video?.duration ?: 0L)
+        val hasAiKey = prefs.getEffectiveGeminiApiKey().isNotEmpty()
+
+        val cached = if (!forceRefresh) vodSummaryManager.getCachedSummary(cacheKey) else null
+        if (cached != null) {
+            renderVodChaptersSidebar(cacheKey, cached)
+            return
+        }
+
+        binding.sidebarLoadingBar.visibility = View.VISIBLE
+        val loadingMsg = if (hasAiKey) {
+            "Scanning VOD chat & generating Gemini AI chapters..."
+        } else {
+            "Scanning VOD chat for hype spikes & highlights..."
+        }
+        showSidebar(
+            title = "✨ VOD Chapters",
+            items = listOf(SelectionItem("loading_chapters", loadingMsg)),
+            context = "vod_chapters",
+            animate = sidebarContext != "vod_chapters"
+        ) { }
+
+        lifecycleScope.launch {
+            val result = vodSummaryManager.generateVodChapters(
+                cacheKey = cacheKey,
+                channelId = channelId,
+                channelName = channel?.username ?: channel?.slug ?: "Streamer",
+                vodTitle = video?.sessionTitle ?: "VOD Broadcast",
+                vodStartEpochMs = startEpochMs,
+                vodDurationMs = durationMs,
+                apiKey = prefs.getEffectiveGeminiApiKey(),
+                forceRefresh = forceRefresh
+            )
+            binding.sidebarLoadingBar.visibility = View.GONE
+            if (currentState != MenuState.SIDEBAR || sidebarContext != "vod_chapters") return@launch
+            renderVodChaptersSidebar(cacheKey, result)
+        }
+    }
+
+    private fun renderVodChaptersSidebar(cacheKey: String, result: VodSummaryResult) {
+        val items = mutableListOf<SelectionItem>()
+        if (result.overview.isNotBlank()) {
+            items.add(SelectionItem("overview_info", "📝 ${result.overview}"))
+        }
+        val currentPosMs = ivsPlayer?.position?.coerceAtLeast(0L) ?: 0L
+        val activeChapterIdx = result.chapters.indexOfLast { it.offsetMs <= currentPosMs + 15_000L }
+
+        if (result.chapters.isEmpty()) {
+            items.add(SelectionItem("empty_chapters", "No chat moments found for this VOD"))
+        } else {
+            result.chapters.forEachIndexed { idx, ch ->
+                val ts = TvVodManager.formatDurationMs(ch.offsetMs)
+                val badge = if (ch.isHighlight) "🔥 " else ""
+                val detail = if (ch.summary.isNotBlank()) " — ${ch.summary}" else ""
+                items.add(
+                    SelectionItem(
+                        id = "chapter_$idx",
+                        title = "$badge[$ts] ${ch.title}$detail",
+                        isSelected = idx == activeChapterIdx,
+                        payload = ch
+                    )
+                )
+            }
+        }
+
+        if (!result.note.isNullOrBlank()) {
+            items.add(SelectionItem("note_key", "ℹ ${result.note}"))
+        }
+        items.add(SelectionItem("refresh_chapters", "↻ Rescan & Regenerate Chapters"))
+
+        val title = if (result.poweredByAi) "✨ AI VOD Chapters" else "🔥 Chat Highlights"
+        val focusId = items.firstOrNull { it.isSelected }?.id
+            ?: items.firstOrNull { it.id.startsWith("chapter_") }?.id
+            ?: items.firstOrNull()?.id
+
+        showSidebar(
+            title = title,
+            items = items,
+            context = "vod_chapters",
+            animate = false,
+            initialFocusId = focusId
+        ) { selected ->
+            when {
+                selected.id == "refresh_chapters" -> {
+                    vodSummaryManager.clearCacheFor(cacheKey)
+                    showVodChaptersSidebar(forceRefresh = true)
+                }
+                selected.id == "note_key" -> {
+                    showGeminiApiKeyDialog()
+                }
+                selected.id.startsWith("chapter_") -> {
+                    val chapter = selected.payload as? VodChapterItem ?: return@showSidebar
+                    val jumpTargetMs = (chapter.offsetMs - 10_000L).coerceAtLeast(0L)
+                    hideAllOverlays()
+                    tvVodManager.seekToPositionMs(jumpTargetMs)
+                    Toast.makeText(
+                        this,
+                        "Jumped to ${TvVodManager.formatDurationMs(jumpTargetMs)} — ${chapter.title}",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+        }
+    }
+
+    private fun showCatchMeUpDialog() {
+        val isVod = tvVodManager.isVodMode
+        val channel = if (isVod) tvVodManager.currentChannel else allChannels.getOrNull(currentChannelIndex)
+        val channelName = channel?.username ?: channel?.slug ?: "Stream"
+        val streamTitle = if (isVod) {
+            tvVodManager.currentVideo?.sessionTitle ?: "VOD Broadcast"
+        } else {
+            channel?.title ?: "Live Stream"
+        }
+
+        val currentEpochMs = when {
+            isVod && tvVodManager.vodStartTimeMillis > 0L -> {
+                tvVodManager.vodStartTimeMillis + (ivsPlayer?.position?.coerceAtLeast(0L) ?: 0L)
+            }
+            isInLiveDvrMode && streamCreatedAtMillis != null -> {
+                streamCreatedAtMillis!! + (ivsPlayer?.position?.coerceAtLeast(0L) ?: 0L)
+            }
+            else -> System.currentTimeMillis()
+        }
+
+        hideAllOverlays()
+        Toast.makeText(this, "Summarizing last 5 minutes of chat...", Toast.LENGTH_SHORT).show()
+
+        lifecycleScope.launch {
+            var numericChannelId = if (isVod) {
+                tvVodManager.currentVodChannelId.takeIf { it > 0L } ?: (channel?.id?.toLongOrNull() ?: 0L)
+            } else {
+                channel?.id?.toLongOrNull() ?: 0L
+            }
+            if (numericChannelId <= 0L && !channel?.slug.isNullOrBlank()) {
+                repository.getChannelDetails(channel!!.slug).onSuccess { details ->
+                    details.id?.let { numericChannelId = it }
+                }
+            }
+
+            val result = vodSummaryManager.summarizeRecentChat(
+                channelId = numericChannelId,
+                channelName = channelName,
+                streamTitle = streamTitle,
+                currentEpochMs = currentEpochMs,
+                apiKey = prefs.getEffectiveGeminiApiKey()
+            )
+            if (isFinishing || isDestroyed) return@launch
+
+            val title = if (result.poweredByAi) {
+                "✨ Catch Me Up — $channelName"
+            } else {
+                "💬 Recent Chat — $channelName"
+            }
+            android.app.AlertDialog.Builder(this@PlayerActivity)
+                .setTitle(title)
+                .setMessage(result.summaryText)
+                .setPositiveButton("Got it", null)
+                .apply {
+                    if (isVod) {
+                        setNeutralButton("VOD Chapters") { _, _ ->
+                            showVodChaptersSidebar()
+                        }
+                    }
+                }
+                .show()
+        }
+    }
+
+    private fun showGeminiApiKeyDialog() {
+        val input = android.widget.EditText(this).apply {
+            hint = "Paste Gemini API key (AIza...)"
+            setText(prefs.tvGeminiApiKey)
+            setSingleLine(true)
+            setPadding(36, 28, 36, 28)
+        }
+        val hasBuildKey = BuildConfig.GEMINI_API_KEY.isNotBlank()
+        val msg = if (hasBuildKey && prefs.tvGeminiApiKey.isBlank()) {
+            "Using Gemini API key baked into this build (from GitHub Secrets). Enter a key below only if you want to override it."
+        } else {
+            "Get a free/Pro Gemini API key at aistudio.google.com/apikey, or add GEMINI_API_KEY in GitHub Actions Secrets so every build includes it automatically."
+        }
+        android.app.AlertDialog.Builder(this)
+            .setTitle("Gemini AI API Key")
+            .setMessage(msg)
+            .setView(input)
+            .setPositiveButton("Save") { _, _ ->
+                prefs.tvGeminiApiKey = input.text?.toString()?.trim().orEmpty()
+                Toast.makeText(
+                    this,
+                    if (prefs.getEffectiveGeminiApiKey().isNotEmpty()) "Gemini AI enabled!" else "Gemini key cleared (using on-device highlights)",
+                    Toast.LENGTH_SHORT
+                ).show()
+                if (sidebarContext == "settings_sub") {
+                    showVodAndOverlaySettings("gemini_api_key")
+                }
+            }
+            .setNeutralButton("Clear") { _, _ ->
+                prefs.tvGeminiApiKey = ""
+                Toast.makeText(this, "Saved key cleared", Toast.LENGTH_SHORT).show()
+                if (sidebarContext == "settings_sub") {
+                    showVodAndOverlaySettings("gemini_api_key")
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     private fun showChannelVodsSidebar(slugOverride: String? = null) {
@@ -6864,9 +7096,15 @@ class PlayerActivity : FragmentActivity() {
         }
         val cornerSizeLabel = getCornerSizeLabel()
         val fontSizeSp = prefs.chatTextSize.toInt()
+        val geminiStatus = when {
+            prefs.tvGeminiApiKey.isNotBlank() -> "Configured (Custom)"
+            BuildConfig.GEMINI_API_KEY.isNotBlank() -> "Configured (Build)"
+            else -> "Not Set (On-Device Highlights)"
+        }
 
         val items = listOf(
             SelectionItem("play_fav_vod", "★ Play $favLabel's Latest VOD Now"),
+            SelectionItem("gemini_api_key", "✨ Gemini AI Key: $geminiStatus"),
             SelectionItem("move_corner_chat", "✥ Move Corner Chat Anywhere (D-Pad)"),
             SelectionItem("corner_size", "Corner Chat Size: $cornerSizeLabel"),
             SelectionItem("reset_corner_pos", "Reset Corner Chat Position (Bottom-Right)"),
@@ -6901,6 +7139,9 @@ class PlayerActivity : FragmentActivity() {
                 "play_fav_vod" -> {
                     hideAllOverlays()
                     tvVodManager.playChannelLatestVod(favSlug)
+                }
+                "gemini_api_key" -> {
+                    showGeminiApiKeyDialog()
                 }
                 "move_corner_chat" -> {
                     enterMoveChatMode()

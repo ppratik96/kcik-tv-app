@@ -101,6 +101,7 @@ class TvVodManager(
         private set
 
     private var vodChannelId: Long = 0L
+    val currentVodChannelId: Long get() = vodChannelId
     private var pendingInitialSeekMs: Long = 0L
     private var lastSyncedPositionMs: Long = -1L
     private var bufferedUntilEpochMs: Long = 0L
@@ -657,6 +658,37 @@ class TvVodManager(
 
         mainHandler.removeCallbacks(commitScrubRunnable)
         mainHandler.postDelayed(commitScrubRunnable, SCRUB_COMMIT_DELAY_MS)
+    }
+
+    fun seekToPositionMs(targetPositionMs: Long) {
+        if (!isVodMode) return
+        val player = activity.ivsPlayer ?: return
+        val duration = player.duration.takeIf { it > 0L } ?: (currentVideo?.duration ?: 0L)
+        val clamped = if (duration > 0L) {
+            targetPositionMs.coerceIn(0L, (duration - 2_000L).coerceAtLeast(0L))
+        } else {
+            targetPositionMs.coerceAtLeast(0L)
+        }
+        mainHandler.removeCallbacks(commitScrubRunnable)
+        pendingScrubTargetMs = null
+        try {
+            player.seekTo(clamped)
+            if (player.state != Player.State.PLAYING) {
+                player.play()
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "seekToPositionMs failed: ${e.message}")
+        }
+        lastSyncedPositionMs = clamped
+        handleSeekResetAndBackfill(clamped)
+        activity.onVodSeekbarUpdated(
+            positionMs = clamped,
+            durationMs = duration,
+            bufferedMs = player.bufferedPosition.coerceAtLeast(0L),
+            isPlaying = true,
+            scrubPreviewPosMs = null,
+            scrubDeltaMs = 0L
+        )
     }
 
     fun commitPendingScrub() {

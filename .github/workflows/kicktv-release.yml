@@ -54,6 +54,8 @@ jobs:
 
       - name: Build Signed Release APK
         shell: bash
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
           set +e
           gradle assembleRelease --stacktrace 2>&1 | tee gradle-build.log

@@ -974,4 +974,15 @@ class AppPreferences(private val context: Context) {
     var tvAutoPlayLatestVodOnStartup: Boolean
         get() = prefs.getBoolean("tv_auto_play_latest_vod_startup", false)
         set(value) = prefs.edit().putBoolean("tv_auto_play_latest_vod_startup", value).apply()
+
+    /** Optional user-entered Gemini API key for AI VOD chapters & Catch Me Up summaries. */
+    var tvGeminiApiKey: String
+        get() = prefs.getString("tv_gemini_api_key", "") ?: ""
+        set(value) = prefs.edit().putString("tv_gemini_api_key", value.trim()).apply()
+
+    fun getEffectiveGeminiApiKey(): String {
+        val local = tvGeminiApiKey.trim()
+        if (local.isNotEmpty()) return local
+        return dev.xacnio.kciktv.BuildConfig.GEMINI_API_KEY.trim()
+    }
 }
