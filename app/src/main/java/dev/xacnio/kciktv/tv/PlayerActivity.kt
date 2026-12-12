@@ -6739,9 +6739,9 @@ class PlayerActivity : FragmentActivity() {
 
         binding.sidebarLoadingBar.visibility = View.VISIBLE
         val loadingMsg = if (hasAiKey) {
-            "Scanning VOD chat & generating Gemini AI chapters..."
+            "Scanning captions, chat & clips for Gemini AI chapters..."
         } else {
-            "Scanning VOD chat for hype spikes & highlights..."
+            "Scanning captions, chat & clips for highlights..."
         }
         showSidebar(
             title = "✨ VOD Chapters",
@@ -6754,10 +6754,12 @@ class PlayerActivity : FragmentActivity() {
             val result = vodSummaryManager.generateVodChapters(
                 cacheKey = cacheKey,
                 channelId = channelId,
+                channelSlug = channel?.slug.orEmpty(),
                 channelName = channel?.username ?: channel?.slug ?: "Streamer",
                 vodTitle = video?.sessionTitle ?: "VOD Broadcast",
                 vodStartEpochMs = startEpochMs,
                 vodDurationMs = durationMs,
+                playbackM3u8Url = video?.source,
                 apiKey = prefs.getEffectiveGeminiApiKey(),
                 forceRefresh = forceRefresh
             )
@@ -6798,7 +6800,11 @@ class PlayerActivity : FragmentActivity() {
         }
         items.add(SelectionItem("refresh_chapters", "↻ Rescan & Regenerate Chapters"))
 
-        val title = if (result.poweredByAi) "✨ AI VOD Chapters" else "🔥 Chat Highlights"
+        val title = if (result.poweredByAi) {
+            "✨ AI Chapters (${result.sourcesLabel})"
+        } else {
+            "🔥 Highlights (${result.sourcesLabel})"
+        }
         val focusId = items.firstOrNull { it.isSelected }?.id
             ?: items.firstOrNull { it.id.startsWith("chapter_") }?.id
             ?: items.firstOrNull()?.id
@@ -6868,19 +6874,34 @@ class PlayerActivity : FragmentActivity() {
                 }
             }
 
+            val activeM3u8 = when {
+                isVod -> tvVodManager.currentVideo?.source
+                isInLiveDvrMode -> liveDvrSourceUrl
+                else -> null
+            }
+            val activePosMs = when {
+                isVod || isInLiveDvrMode -> ivsPlayer?.position?.coerceAtLeast(0L)
+                else -> null
+            }
+            val cacheKey = tvVodManager.currentVideo?.uuid ?: channel?.slug
+
             val result = vodSummaryManager.summarizeRecentChat(
+                cacheKey = cacheKey,
                 channelId = numericChannelId,
                 channelName = channelName,
                 streamTitle = streamTitle,
                 currentEpochMs = currentEpochMs,
+                currentVodPositionMs = activePosMs,
+                playbackM3u8Url = activeM3u8,
                 apiKey = prefs.getEffectiveGeminiApiKey()
             )
             if (isFinishing || isDestroyed) return@launch
 
+            val sourceTag = if (result.usedCaptions) " (Captions + Chat)" else ""
             val title = if (result.poweredByAi) {
-                "✨ Catch Me Up — $channelName"
+                "✨ Catch Me Up — $channelName$sourceTag"
             } else {
-                "💬 Recent Chat — $channelName"
+                "💬 Recent Activity — $channelName$sourceTag"
             }
             android.app.AlertDialog.Builder(this@PlayerActivity)
                 .setTitle(title)

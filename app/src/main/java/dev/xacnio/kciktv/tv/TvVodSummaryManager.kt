@@ -1,14 +1,19 @@
 /**
  * File: TvVodSummaryManager.kt
  *
- * Description: Samples Kick VOD & Live chat history to generate jumpable chapters,
- * hype-spike highlights, and "Catch Me Up" summaries (on-device + optional Gemini AI).
+ * Description: Multi-signal VOD & Live intelligence engine combining:
+ *  1) Kick HLS WebVTT (.vtt) closed-caption speech transcripts
+ *  2) Kick historical chat velocity spikes & viewer messages
+ *  3) Viewer-created channel clips recorded during the broadcast
+ * Powered by Gemini 4 Hydrogen (VOD Chapters) and Gemini 3 Flash (Catch Me Up),
+ * with automatic on-device fallback when no API key is configured.
  */
 package dev.xacnio.kciktv.tv
 
 import android.util.Log
 import dev.xacnio.kciktv.shared.data.api.RetrofitClient
 import dev.xacnio.kciktv.shared.data.model.ChatHistoryMessage
+import dev.xacnio.kciktv.shared.util.DateParseUtils
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -42,13 +47,15 @@ data class VodSummaryResult(
     val chapters: List<VodChapterItem>,
     val poweredByAi: Boolean,
     val sampledBuckets: Int,
+    val sourcesLabel: String = "Chat",
     val note: String? = null
 )
 
 data class CatchMeUpResult(
     val summaryText: String,
     val poweredByAi: Boolean,
-    val messageCount: Int
+    val messageCount: Int,
+    val usedCaptions: Boolean = false
 )
 
 class TvVodSummaryManager {
@@ -56,13 +63,29 @@ class TvVodSummaryManager {
     private data class SampledBucket(
         val offsetMs: Long,
         val count: Int,
-        val cleanedMessages: List<String>
+        val cleanedMessages: List<String>,
+        val spokenTranscript: String = ""
+    )
+
+    private data class VttSegmentRef(
+        val startMs: Long,
+        val durationMs: Long,
+        val url: String
+    )
+
+    private data class MatchedVodClip(
+        val offsetMs: Long,
+        val title: String,
+        val views: Int
     )
 
     companion object {
         private const val TAG = "TvVodSummaryManager"
         private val EMOTE_TAG_REGEX = Regex("\\[emote:\\d+:([^\\]]+)\\]")
         private val NON_WORD_REGEX = Regex("[^a-zA-Z0-9']+")
+        private val HTML_TAG_REGEX = Regex("<[^>]+>")
+        private val SUBTITLE_URI_REGEX = Regex("""URI="([^"]+)"""")
+        private val SUBTITLE_LANG_REGEX = Regex("""LANGUAGE="([^"]+)"""")
 
         private val KNOWN_BOT_NAMES = setOf(
             "botrix", "kickbot", "nightbot", "streamelements", "fossabot",
@@ -78,7 +101,7 @@ class TvVodSummaryManager {
         )
 
         // Best quality-to-latency split for TV:
-        // - VOD Chapters (cached once per VOD, noisy multi-hour chat): Gemini 4 Hydrogen first
+        // - VOD Chapters (cached once per VOD, multi-hour transcript + chat + clips): Gemini 4 Hydrogen first
         // - Catch Me Up (interactive live popup, needs ~1-2s latency): Gemini 3 Flash first
         private val VOD_CHAPTER_MODELS = listOf(
             "gemini-4-hydrogen",
@@ -100,6 +123,7 @@ class TvVodSummaryManager {
         }
 
         private val chapterCache = ConcurrentHashMap<String, VodSummaryResult>()
+        private val subtitleIndexCache = ConcurrentHashMap<String, List<VttSegmentRef>>()
     }
 
     fun getCachedSummary(cacheKey: String): VodSummaryResult? = chapterCache[cacheKey]
@@ -109,16 +133,18 @@ class TvVodSummaryManager {
     }
 
     /**
-     * Samples chat across the VOD and generates jumpable chapters + highlights.
-     * Uses Gemini Flash when [apiKey] is non-blank, with automatic fallback to on-device highlights.
+     * Multi-signal VOD chapter generator:
+     * Pulls HLS WebVTT closed captions + Kick chat history spikes + viewer-created clips in parallel.
      */
     suspend fun generateVodChapters(
         cacheKey: String,
         channelId: Long,
+        channelSlug: String,
         channelName: String,
         vodTitle: String,
         vodStartEpochMs: Long,
         vodDurationMs: Long,
+        playbackM3u8Url: String?,
         apiKey: String?,
         forceRefresh: Boolean = false
     ): VodSummaryResult = withContext(Dispatchers.IO) {
@@ -126,7 +152,7 @@ class TvVodSummaryManager {
             chapterCache[cacheKey]?.let { return@withContext it }
         }
 
-        if (channelId <= 0L || vodStartEpochMs <= 0L || vodDurationMs < 30_000L) {
+        if (vodDurationMs < 30_000L) {
             return@withContext VodSummaryResult(
                 overview = "VOD metadata is still loading — try again in a few seconds.",
                 chapters = emptyList(),
@@ -135,12 +161,12 @@ class TvVodSummaryManager {
             )
         }
 
-        // Choose 40..64 evenly-spaced 5s chat buckets across the VOD
+        // Choose 36..56 evenly-spaced windows across the VOD
         val bucketCount = when {
-            vodDurationMs < 20 * 60_000L -> 30
-            vodDurationMs < 90 * 60_000L -> 48
-            vodDurationMs < 4 * 3_600_000L -> 56
-            else -> 64
+            vodDurationMs < 20 * 60_000L -> 28
+            vodDurationMs < 90 * 60_000L -> 42
+            vodDurationMs < 4 * 3_600_000L -> 50
+            else -> 56
         }
 
         val stepMs = (vodDurationMs / bucketCount.toLong()).coerceAtLeast(15_000L)
@@ -148,19 +174,65 @@ class TvVodSummaryManager {
             (idx.toLong() * stepMs).coerceAtMost((vodDurationMs - 5_000L).coerceAtLeast(0L))
         }.distinct()
 
-        val sampled = sampleChatBuckets(channelId, vodStartEpochMs, offsets)
-        val nonEmptyCount = sampled.count { it.count > 0 }
+        // Fetch all 3 signals concurrently:
+        // 1) HLS WebVTT subtitle timeline + sampled spoken transcripts
+        // 2) Kick archived chat buckets
+        // 3) Viewer-created clips recorded during this broadcast
+        val (rawChatBuckets, vttByOffset, matchedClips) = coroutineScope {
+            val chatDeferred = async {
+                if (channelId > 0L && vodStartEpochMs > 0L) {
+                    sampleChatBuckets(channelId, vodStartEpochMs, offsets)
+                } else {
+                    offsets.map { SampledBucket(it, 0, emptyList()) }
+                }
+            }
+            val captionsDeferred = async {
+                if (!playbackM3u8Url.isNullOrBlank()) {
+                    val timeline = getOrLoadSubtitleTimeline(cacheKey, playbackM3u8Url)
+                    if (timeline.isNotEmpty()) {
+                        sampleVttTranscripts(timeline, offsets)
+                    } else {
+                        emptyMap()
+                    }
+                } else {
+                    emptyMap()
+                }
+            }
+            val clipsDeferred = async {
+                if (channelSlug.isNotBlank() && vodStartEpochMs > 0L) {
+                    fetchMatchingVodClips(channelSlug, vodStartEpochMs, vodDurationMs)
+                } else {
+                    emptyList()
+                }
+            }
+            Triple(chatDeferred.await(), captionsDeferred.await(), clipsDeferred.await())
+        }
 
-        if (nonEmptyCount == 0) {
+        val sampled = rawChatBuckets.map { bucket ->
+            bucket.copy(spokenTranscript = vttByOffset[bucket.offsetMs].orEmpty())
+        }
+
+        val hasChat = sampled.any { it.count > 0 }
+        val hasCaptions = sampled.any { it.spokenTranscript.isNotBlank() }
+        val hasClips = matchedClips.isNotEmpty()
+
+        val sourceParts = mutableListOf<String>()
+        if (hasCaptions) sourceParts.add("Captions")
+        if (hasChat) sourceParts.add("Chat")
+        if (hasClips) sourceParts.add("${matchedClips.size} Clips")
+        val sourcesLabel = sourceParts.joinToString(" + ").ifEmpty { "Metadata" }
+
+        if (!hasChat && !hasCaptions && !hasClips) {
             return@withContext VodSummaryResult(
-                overview = "No archived chat messages were found for this VOD.",
+                overview = "No captions, archived chat, or clips were found for this VOD.",
                 chapters = emptyList(),
                 poweredByAi = false,
-                sampledBuckets = sampled.size
+                sampledBuckets = sampled.size,
+                sourcesLabel = sourcesLabel
             )
         }
 
-        val onDeviceResult = buildOnDeviceHighlights(sampled, vodDurationMs, vodTitle)
+        val onDeviceResult = buildOnDeviceHighlights(sampled, matchedClips, vodDurationMs, vodTitle, sourcesLabel)
         val cleanKey = apiKey?.trim().orEmpty()
 
         val finalResult = if (cleanKey.isNotEmpty()) {
@@ -169,14 +241,16 @@ class TvVodSummaryManager {
                 channelName = channelName,
                 vodTitle = vodTitle,
                 vodDurationMs = vodDurationMs,
-                sampled = sampled
+                sampled = sampled,
+                matchedClips = matchedClips,
+                sourcesLabel = sourcesLabel
             )
             aiResult ?: onDeviceResult.copy(
-                note = "Gemini AI unavailable — showing on-device chat highlights"
+                note = "Gemini AI unavailable — showing on-device highlights ($sourcesLabel)"
             )
         } else {
             onDeviceResult.copy(
-                note = "On-device chat highlights (add a Gemini API key in Settings for AI summaries)"
+                note = "On-device highlights ($sourcesLabel) — add a Gemini API key in Settings for AI chapters"
             )
         }
 
@@ -187,34 +261,68 @@ class TvVodSummaryManager {
     }
 
     /**
-     * Summarizes the last ~5 minutes of chat around [currentEpochMs] (works for both VODs and Live!).
+     * Summarizes the last ~4-5 minutes around [currentEpochMs] / [currentVodPositionMs]
+     * using BOTH closed captions (when available on VOD/DVR) AND recent chat messages.
      */
     suspend fun summarizeRecentChat(
+        cacheKey: String?,
         channelId: Long,
         channelName: String,
         streamTitle: String,
         currentEpochMs: Long,
+        currentVodPositionMs: Long?,
+        playbackM3u8Url: String?,
         apiKey: String?
     ): CatchMeUpResult = withContext(Dispatchers.IO) {
-        if (channelId <= 0L || currentEpochMs <= 0L) {
+        if (channelId <= 0L && playbackM3u8Url.isNullOrBlank()) {
             return@withContext CatchMeUpResult(
-                summaryText = "Chat channel info isn't ready yet — try again in a moment.",
+                summaryText = "Stream info isn't ready yet — try again in a moment.",
                 poweredByAi = false,
                 messageCount = 0
             )
         }
 
-        // Sample 10 buckets across the last 5 minutes (every 30 seconds)
-        val windowStartMs = currentEpochMs - 5 * 60_000L
-        val offsets = (0 until 10).map { it * 30_000L }
-        val sampled = sampleChatBuckets(channelId, windowStartMs, offsets)
-        val allMsgs = sampled.flatMap { it.cleanedMessages }.distinct()
+        val (allMsgs, recentTranscript) = coroutineScope {
+            val chatDeferred = async {
+                if (channelId > 0L && currentEpochMs > 0L) {
+                    val windowStartMs = currentEpochMs - 5 * 60_000L
+                    val offsets = (0 until 10).map { it * 30_000L }
+                    sampleChatBuckets(channelId, windowStartMs, offsets)
+                        .flatMap { it.cleanedMessages }
+                        .distinct()
+                } else {
+                    emptyList()
+                }
+            }
+            val captionDeferred = async {
+                if (!playbackM3u8Url.isNullOrBlank() && currentVodPositionMs != null && currentVodPositionMs >= 0L) {
+                    val key = cacheKey ?: playbackM3u8Url.take(64)
+                    val timeline = getOrLoadSubtitleTimeline(key, playbackM3u8Url)
+                    if (timeline.isNotEmpty()) {
+                        // Sample ~10 segments covering the last ~3.5 minutes right before the playhead
+                        val startPos = (currentVodPositionMs - 210_000L).coerceAtLeast(0L)
+                        val matchingSegs = timeline
+                            .filter { it.startMs in startPos..currentVodPositionMs }
+                            .takeLast(12)
+                        val vttLines = fetchVttSegmentsOrdered(matchingSegs)
+                        vttLines.joinToString(" ").trim().take(2400)
+                    } else {
+                        ""
+                    }
+                } else {
+                    ""
+                }
+            }
+            Pair(chatDeferred.await(), captionDeferred.await())
+        }
 
-        if (allMsgs.isEmpty()) {
+        val usedCaptions = recentTranscript.isNotBlank()
+        if (allMsgs.isEmpty() && !usedCaptions) {
             return@withContext CatchMeUpResult(
-                summaryText = "Chat has been quiet over the last 5 minutes — not enough messages to summarize.",
+                summaryText = "Not enough recent speech captions or chat messages in the last 5 minutes to summarize.",
                 poweredByAi = false,
-                messageCount = 0
+                messageCount = 0,
+                usedCaptions = false
             )
         }
 
@@ -224,31 +332,216 @@ class TvVodSummaryManager {
                 apiKey = cleanKey,
                 channelName = channelName,
                 streamTitle = streamTitle,
-                messages = allMsgs.takeLast(90)
+                spokenTranscript = recentTranscript,
+                messages = allMsgs.takeLast(80)
             )
             if (!aiSummary.isNullOrBlank()) {
                 return@withContext CatchMeUpResult(
                     summaryText = aiSummary,
                     poweredByAi = true,
-                    messageCount = allMsgs.size
+                    messageCount = allMsgs.size,
+                    usedCaptions = usedCaptions
                 )
             }
         }
 
         // On-device fallback summary
+        val sb = StringBuilder()
+        if (usedCaptions) {
+            sb.appendLine("Spoken captions (last ~3 min):")
+            sb.appendLine("\"${recentTranscript.takeLast(320)}\"")
+            sb.appendLine()
+        }
         val topWords = extractTopKeywords(allMsgs, limit = 6)
-        val sampleLines = allMsgs.takeLast(5).joinToString("\n") { "• $it" }
-        val keywordLine = if (topWords.isNotEmpty()) {
-            "Trending in chat: ${topWords.joinToString(", ")}\n\n"
-        } else {
-            ""
+        if (topWords.isNotEmpty()) {
+            sb.appendLine("Trending in chat: ${topWords.joinToString(", ")}")
+            sb.appendLine()
+        }
+        if (allMsgs.isNotEmpty()) {
+            sb.appendLine("Recent chat (${allMsgs.size} sampled):")
+            allMsgs.takeLast(4).forEach { sb.appendLine("• $it") }
         }
         CatchMeUpResult(
-            summaryText = "Last 5 min (${allMsgs.size} sampled messages)\n\n${keywordLine}Recent chat:\n$sampleLines",
+            summaryText = sb.toString().trim(),
             poweredByAi = false,
-            messageCount = allMsgs.size
+            messageCount = allMsgs.size,
+            usedCaptions = usedCaptions
         )
     }
+
+    // ==================== Signal 1: HLS WebVTT Closed Captions ====================
+
+    private fun getOrLoadSubtitleTimeline(cacheKey: String, masterM3u8Url: String): List<VttSegmentRef> {
+        subtitleIndexCache[cacheKey]?.let { return it }
+        return try {
+            val masterReq = Request.Builder().url(masterM3u8Url).get().build()
+            val masterBody = RetrofitClient.okHttpClient.newCall(masterReq).execute().use { resp ->
+                if (!resp.isSuccessful) return emptyList()
+                resp.body?.string()
+            } ?: return emptyList()
+
+            val subLines = masterBody.lineSequence()
+                .map { it.trim() }
+                .filter { it.startsWith("#EXT-X-MEDIA:") && it.contains("TYPE=SUBTITLES") }
+                .toList()
+            if (subLines.isEmpty()) return emptyList()
+
+            // Prefer English track, otherwise first available subtitle track
+            val chosenLine = subLines.firstOrNull { line ->
+                SUBTITLE_LANG_REGEX.find(line)?.groupValues?.getOrNull(1)?.equals("en", ignoreCase = true) == true
+            } ?: subLines.first()
+
+            val rawSubUri = SUBTITLE_URI_REGEX.find(chosenLine)?.groupValues?.getOrNull(1) ?: return emptyList()
+            val subPlaylistUrl = if (rawSubUri.startsWith("http")) {
+                rawSubUri
+            } else {
+                "${masterM3u8Url.substringBeforeLast("/")}/$rawSubUri"
+            }
+
+            val subReq = Request.Builder().url(subPlaylistUrl).get().build()
+            val subBody = RetrofitClient.okHttpClient.newCall(subReq).execute().use { resp ->
+                if (!resp.isSuccessful) return emptyList()
+                resp.body?.string()
+            } ?: return emptyList()
+
+            val subBase = subPlaylistUrl.substringBeforeLast("/")
+            val segments = mutableListOf<VttSegmentRef>()
+            var cumulativeMs = 0L
+            var pendingDurationMs = 12_500L
+
+            for (rawLine in subBody.lineSequence()) {
+                val line = rawLine.trim()
+                if (line.isEmpty()) continue
+                if (line.startsWith("#EXTINF:")) {
+                    val durSec = line.removePrefix("#EXTINF:").substringBefore(",").trim().toDoubleOrNull()
+                    if (durSec != null && durSec > 0.0) {
+                        pendingDurationMs = (durSec * 1000.0).toLong()
+                    }
+                } else if (!line.startsWith("#")) {
+                    val segUrl = if (line.startsWith("http")) line else "$subBase/$line"
+                    segments.add(
+                        VttSegmentRef(
+                            startMs = cumulativeMs,
+                            durationMs = pendingDurationMs,
+                            url = segUrl
+                        )
+                    )
+                    cumulativeMs += pendingDurationMs
+                }
+            }
+
+            if (segments.isNotEmpty()) {
+                subtitleIndexCache[cacheKey] = segments
+                Log.d(TAG, "Indexed ${segments.size} VTT caption segments for $cacheKey")
+            }
+            segments
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to load HLS subtitle timeline: ${e.message}")
+            emptyList()
+        }
+    }
+
+    private suspend fun sampleVttTranscripts(
+        timeline: List<VttSegmentRef>,
+        offsetsMs: List<Long>
+    ): Map<Long, String> = coroutineScope {
+        val semaphore = Semaphore(10)
+        offsetsMs.map { offsetMs ->
+            async(Dispatchers.IO) {
+                val seg = timeline.minByOrNull { abs(it.startMs - offsetMs) }
+                if (seg == null) {
+                    offsetMs to ""
+                } else {
+                    val text = semaphore.withPermit { fetchAndCleanSingleVtt(seg.url) }
+                    offsetMs to text
+                }
+            }
+        }.awaitAll().toMap()
+    }
+
+    private suspend fun fetchVttSegmentsOrdered(segments: List<VttSegmentRef>): List<String> = coroutineScope {
+        val semaphore = Semaphore(8)
+        segments.map { seg ->
+            async(Dispatchers.IO) {
+                semaphore.withPermit { fetchAndCleanSingleVtt(seg.url) }
+            }
+        }.awaitAll().filter { it.isNotBlank() }
+    }
+
+    private fun fetchAndCleanSingleVtt(url: String): String {
+        return try {
+            val req = Request.Builder().url(url).get().build()
+            val raw = RetrofitClient.okHttpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return ""
+                resp.body?.string().orEmpty()
+            }
+            deduplicateRollingVtt(raw)
+        } catch (e: Exception) {
+            ""
+        }
+    }
+
+    /**
+     * Collapses Kick's rolling live WebVTT captions (where each 300ms cue repeats and appends
+     * one word to the previous cue) into clean, deduplicated spoken text.
+     */
+    private fun deduplicateRollingVtt(rawVtt: String): String {
+        if (rawVtt.isBlank()) return ""
+        val cueLines = mutableListOf<String>()
+        for (rawLine in rawVtt.lineSequence()) {
+            val line = rawLine.trim()
+            if (line.isEmpty() ||
+                line.startsWith("WEBVTT") ||
+                line.startsWith("X-TIMESTAMP-MAP") ||
+                line.startsWith("NOTE") ||
+                line.contains("-->") ||
+                line.all { it.isDigit() }
+            ) {
+                continue
+            }
+            val cleaned = HTML_TAG_REGEX.replace(line, "")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+            if (cleaned.isNotEmpty()) {
+                cueLines.add(cleaned)
+            }
+        }
+        if (cueLines.isEmpty()) return ""
+
+        val mergedWords = mutableListOf<String>()
+        for (cue in cueLines) {
+            val words = cue.split(" ").filter { it.isNotBlank() }
+            if (words.isEmpty()) continue
+            if (mergedWords.isEmpty()) {
+                mergedWords.addAll(words)
+                continue
+            }
+            // Find the largest overlap between the tail of mergedWords and the head of words
+            val maxOverlap = minOf(mergedWords.size, words.size, 14)
+            var overlap = 0
+            for (k in maxOverlap downTo 1) {
+                var allMatch = true
+                for (i in 0 until k) {
+                    if (!mergedWords[mergedWords.size - k + i].equals(words[i], ignoreCase = true)) {
+                        allMatch = false
+                        break
+                    }
+                }
+                if (allMatch) {
+                    overlap = k
+                    break
+                }
+            }
+            if (overlap < words.size) {
+                for (i in overlap until words.size) {
+                    mergedWords.add(words[i])
+                }
+            }
+        }
+        return mergedWords.joinToString(" ").trim().take(260)
+    }
+
+    // ==================== Signal 2: Kick Chat History ====================
 
     private suspend fun sampleChatBuckets(
         channelId: Long,
@@ -300,10 +593,52 @@ class TvVodSummaryManager {
         return out
     }
 
+    // ==================== Signal 3: Viewer-Created Channel Clips ====================
+
+    private suspend fun fetchMatchingVodClips(
+        channelSlug: String,
+        vodStartEpochMs: Long,
+        vodDurationMs: Long
+    ): List<MatchedVodClip> {
+        return try {
+            val resp = RetrofitClient.channelService.getChannelClips(
+                slug = channelSlug,
+                cursor = null,
+                sort = "date",
+                time = "month"
+            )
+            if (!resp.isSuccessful) return emptyList()
+            val clips = resp.body()?.clips.orEmpty()
+            val vodEndEpochMs = vodStartEpochMs + vodDurationMs + 120_000L
+            clips.mapNotNull { clip ->
+                val clipCreatedMs = DateParseUtils.parseIsoDateWithMs(clip.createdAt)
+                val title = clip.title?.trim().orEmpty()
+                if (clipCreatedMs in vodStartEpochMs..vodEndEpochMs && title.isNotEmpty()) {
+                    val clipDurMs = ((clip.duration ?: 30).coerceIn(5, 120)) * 1000L
+                    val offsetMs = (clipCreatedMs - vodStartEpochMs - clipDurMs).coerceIn(0L, vodDurationMs)
+                    MatchedVodClip(
+                        offsetMs = offsetMs,
+                        title = title.take(90),
+                        views = clip.views ?: 0
+                    )
+                } else {
+                    null
+                }
+            }.sortedByDescending { it.views }.take(12).sortedBy { it.offsetMs }
+        } catch (e: Exception) {
+            Log.w(TAG, "Clip lookup skipped for $channelSlug: ${e.message}")
+            emptyList()
+        }
+    }
+
+    // ==================== On-Device Fallback Highlights ====================
+
     private fun buildOnDeviceHighlights(
         sampled: List<SampledBucket>,
+        matchedClips: List<MatchedVodClip>,
         vodDurationMs: Long,
-        vodTitle: String
+        vodTitle: String,
+        sourcesLabel: String
     ): VodSummaryResult {
         val nonZeroCounts = sampled.map { it.count }.filter { it > 0 }.sorted()
         val median = if (nonZeroCounts.isNotEmpty()) {
@@ -327,23 +662,39 @@ class TvVodSummaryManager {
         val chapters = mutableListOf<VodChapterItem>()
 
         // Always include Start
-        sampled.firstOrNull { it.count > 0 }?.let { first ->
-            val words = extractTopKeywords(first.cleanedMessages, 4)
-            val kwStr = if (words.isNotEmpty()) words.joinToString(", ") else vodTitle.take(40)
+        sampled.firstOrNull { it.count > 0 || it.spokenTranscript.isNotBlank() }?.let { first ->
+            val summary = first.spokenTranscript.take(80).ifBlank {
+                val words = extractTopKeywords(first.cleanedMessages, 4)
+                if (words.isNotEmpty()) words.joinToString(", ") else vodTitle.take(40)
+            }
             chapters.add(
                 VodChapterItem(
                     offsetMs = 0L,
                     title = "Stream Start",
-                    summary = kwStr,
+                    summary = summary,
                     isHighlight = false,
                     messageCount = first.count
                 )
             )
         }
 
-        // Add detected hype spikes
+        // Add viewer-created clips from this broadcast first
+        matchedClips.take(5).forEach { clip ->
+            chapters.add(
+                VodChapterItem(
+                    offsetMs = clip.offsetMs,
+                    title = "Clip: ${clip.title}",
+                    summary = "${clip.views} clip views",
+                    isHighlight = true
+                )
+            )
+        }
+
+        // Add detected chat hype spikes (enriched with spoken captions if available)
         selectedSpikes.sortedBy { it.offsetMs }.forEach { spike ->
+            if (chapters.any { abs(it.offsetMs - spike.offsetMs) < 60_000L }) return@forEach
             val words = extractTopKeywords(spike.cleanedMessages, 4)
+            val speechPreview = spike.spokenTranscript.take(75)
             val sampleQuote = spike.cleanedMessages.firstOrNull { it.length in 10..65 }
                 ?: spike.cleanedMessages.firstOrNull().orEmpty()
             val title = if (words.isNotEmpty()) {
@@ -355,7 +706,7 @@ class TvVodSummaryManager {
                 VodChapterItem(
                     offsetMs = spike.offsetMs,
                     title = title,
-                    summary = sampleQuote.ifEmpty { "${spike.count} messages in 5s" },
+                    summary = speechPreview.ifBlank { sampleQuote.ifBlank { "${spike.count} messages in 5s" } },
                     isHighlight = true,
                     messageCount = spike.count
                 )
@@ -370,15 +721,16 @@ class TvVodSummaryManager {
                 val targetMs = i * segStep
                 if (chapters.any { abs(it.offsetMs - targetMs) < segStep / 2 }) continue
                 val nearest = sampled.minByOrNull { abs(it.offsetMs - targetMs) } ?: continue
-                if (nearest.count == 0) continue
+                if (nearest.count == 0 && nearest.spokenTranscript.isBlank()) continue
                 val words = extractTopKeywords(nearest.cleanedMessages, 4)
-                val quote = nearest.cleanedMessages.firstOrNull { it.length in 10..65 }
-                    ?: nearest.cleanedMessages.firstOrNull().orEmpty()
+                val preview = nearest.spokenTranscript.take(75).ifBlank {
+                    nearest.cleanedMessages.firstOrNull { it.length in 10..65 }.orEmpty()
+                }
                 chapters.add(
                     VodChapterItem(
                         offsetMs = nearest.offsetMs,
                         title = if (words.isNotEmpty()) words.take(3).joinToString(", ") else "Segment $i",
-                        summary = quote,
+                        summary = preview,
                         isHighlight = false,
                         messageCount = nearest.count
                     )
@@ -387,18 +739,14 @@ class TvVodSummaryManager {
         }
 
         val sortedChapters = chapters.sortedBy { it.offsetMs }
-        val peakCount = selectedSpikes.size
-        val overview = if (peakCount > 0) {
-            "Found $peakCount chat hype spikes across ${TvVodManager.formatDurationMs(vodDurationMs)}."
-        } else {
-            "Sampled ${sampled.size} chat windows across ${TvVodManager.formatDurationMs(vodDurationMs)}."
-        }
+        val overview = "Analyzed ${TvVodManager.formatDurationMs(vodDurationMs)} using $sourcesLabel."
 
         return VodSummaryResult(
             overview = overview,
             chapters = sortedChapters,
             poweredByAi = false,
-            sampledBuckets = sampled.size
+            sampledBuckets = sampled.size,
+            sourcesLabel = sourcesLabel
         )
     }
 
@@ -421,12 +769,16 @@ class TvVodSummaryManager {
             .map { it.key }
     }
 
+    // ==================== Gemini Multi-Signal Prompts ====================
+
     private fun callGeminiForVodChapters(
         apiKey: String,
         channelName: String,
         vodTitle: String,
         vodDurationMs: Long,
-        sampled: List<SampledBucket>
+        sampled: List<SampledBucket>,
+        matchedClips: List<MatchedVodClip>,
+        sourcesLabel: String
     ): VodSummaryResult? {
         val nonZero = sampled.map { it.count }.filter { it > 0 }.sorted()
         val median = if (nonZero.isNotEmpty()) nonZero[nonZero.size / 2] else 1
@@ -436,44 +788,69 @@ class TvVodSummaryManager {
         digestBuilder.appendLine("Streamer: $channelName")
         digestBuilder.appendLine("VOD Title: $vodTitle")
         digestBuilder.appendLine("Duration: ${TvVodManager.formatDurationMs(vodDurationMs)} (${vodDurationMs / 1000L} seconds)")
+        digestBuilder.appendLine("Available signals: $sourcesLabel")
         digestBuilder.appendLine()
-        digestBuilder.appendLine("Sampled chat windows (format: [HH:MM:SS | offset_sec | msgs_in_5s]):")
 
+        if (matchedClips.isNotEmpty()) {
+            digestBuilder.appendLine("Viewer-created clips from this broadcast:")
+            matchedClips.forEach { clip ->
+                val ts = TvVodManager.formatDurationMs(clip.offsetMs)
+                digestBuilder.appendLine("- [$ts | ${clip.offsetMs / 1000L}s | ${clip.views} views]: ${clip.title}")
+            }
+            digestBuilder.appendLine()
+        }
+
+        digestBuilder.appendLine("Chronological VOD timeline samples (Speech captions + Chat reactions):")
         for (bucket in sampled) {
-            if (bucket.count == 0) continue
+            if (bucket.count == 0 && bucket.spokenTranscript.isBlank()) continue
             val ts = TvVodManager.formatDurationMs(bucket.offsetMs)
             val sec = bucket.offsetMs / 1000L
             val spikeTag = if (bucket.count >= spikeThreshold) " [HYPE SPIKE]" else ""
-            val maxSamples = if (bucket.count >= spikeThreshold) 10 else 5
-            val lines = bucket.cleanedMessages.distinct().take(maxSamples).joinToString(" | ")
-            digestBuilder.appendLine("[$ts | ${sec}s | ${bucket.count} msgs$spikeTag]: $lines")
+            digestBuilder.append("[$ts | ${sec}s")
+            if (bucket.count > 0) digestBuilder.append(" | ${bucket.count} chat msgs$spikeTag")
+            digestBuilder.appendLine("]")
+            if (bucket.spokenTranscript.isNotBlank()) {
+                digestBuilder.appendLine("  Speech: ${bucket.spokenTranscript}")
+            }
+            if (bucket.count > 0) {
+                val maxSamples = if (bucket.count >= spikeThreshold) 8 else 4
+                val lines = bucket.cleanedMessages.distinct().take(maxSamples).joinToString(" | ")
+                digestBuilder.appendLine("  Chat: $lines")
+            }
         }
 
         val prompt = """
-You are summarizing a Kick livestream VOD for a TV viewer using sampled chat messages.
-Based on the chat transcript below, produce a clean chronological chapter list so the viewer can jump to interesting moments or topic changes.
+You are creating YouTube-style jumpable chapters for a Kick livestream VOD on a TV app.
+You have the streamer's closed-caption speech transcript, viewer chat reactions (with HYPE SPIKE markers), and any viewer-created clips from the broadcast.
 
 Rules:
 - Return ONLY valid JSON matching this exact schema:
   {
-    "overview": "1-2 concise sentences summarizing what happens overall in this VOD.",
+    "overview": "1-2 concise sentences summarizing the overall stream.",
     "chapters": [
       {
         "offset_sec": 0,
-        "title": "Short 3-6 word title",
-        "summary": "1 concise sentence about what's happening",
+        "title": "Specific 3-6 word chapter title",
+        "summary": "1 concise sentence describing what is happening here",
         "is_highlight": false
       }
     ]
   }
-- Produce 8 to 14 chronological chapters spread across the VOD (0 to ${vodDurationMs / 1000L} seconds).
-- Set "is_highlight": true on the 3-5 biggest hype spikes / funniest / most exciting moments.
-- Keep titles specific and punchy for a TV screen (avoid generic labels like "Chat reacts"). Do not invent events unsupported by chat.
+- Produce 8 to 15 chronological chapters spread across the VOD (0 to ${vodDurationMs / 1000L} seconds).
+- Use the Speech transcript and Clips to identify concrete events, conversations, locations, games, or story arcs — avoid generic filler like "Chat reacts" or "Gaming moment".
+- Set "is_highlight": true on the 3-5 most exciting, funniest, or most clipped/spiked moments.
+- Keep titles and summaries punchy and easy to scan on a TV screen. Do not hallucinate events unsupported by the data.
 
 ${digestBuilder}
         """.trimIndent()
 
-        val rawText = executeGeminiJsonRequest(apiKey, prompt, expectJson = true, models = VOD_CHAPTER_MODELS) ?: return null
+        val rawText = executeGeminiJsonRequest(
+            apiKey = apiKey,
+            prompt = prompt,
+            expectJson = true,
+            models = VOD_CHAPTER_MODELS
+        ) ?: return null
+
         return try {
             val cleanJson = rawText
                 .removePrefix("```json")
@@ -505,10 +882,11 @@ ${digestBuilder}
             }
             if (chapters.isEmpty()) return null
             VodSummaryResult(
-                overview = overview.ifEmpty { "AI-generated VOD chapters" },
+                overview = overview.ifEmpty { "AI chapters ($sourcesLabel)" },
                 chapters = chapters.sortedBy { it.offsetMs },
                 poweredByAi = true,
-                sampledBuckets = sampled.size
+                sampledBuckets = sampled.size,
+                sourcesLabel = sourcesLabel
             )
         } catch (e: Exception) {
             Log.w(TAG, "Failed to parse Gemini chapters JSON: ${e.message}")
@@ -520,20 +898,32 @@ ${digestBuilder}
         apiKey: String,
         channelName: String,
         streamTitle: String,
+        spokenTranscript: String,
         messages: List<String>
     ): String? {
-        val prompt = """
-Summarize what has been happening in the last 5 minutes of this Kick livestream based on chat messages.
-Streamer: $channelName
-Title: $streamTitle
+        val sb = StringBuilder()
+        sb.appendLine("Summarize what just happened over the last ~4-5 minutes of this Kick livestream.")
+        sb.appendLine("Streamer: $channelName")
+        sb.appendLine("Title: $streamTitle")
+        sb.appendLine()
+        sb.appendLine("Give 2 to 4 short, specific bullet points suitable for a TV popup (no intro filler, no markdown bold asterisks).")
+        sb.appendLine()
+        if (spokenTranscript.isNotBlank()) {
+            sb.appendLine("Spoken captions (what the streamer/voice chat just said):")
+            sb.appendLine(spokenTranscript)
+            sb.appendLine()
+        }
+        if (messages.isNotEmpty()) {
+            sb.appendLine("Recent viewer chat:")
+            messages.forEach { sb.appendLine("- $it") }
+        }
 
-Give 2 to 4 short, punchy bullet points suitable for a TV popup (no intro filler, no markdown bold asterisks).
-
-Recent chat messages:
-${messages.joinToString("\n") { "- $it" }}
-        """.trimIndent()
-
-        return executeGeminiJsonRequest(apiKey, prompt, expectJson = false, models = CATCH_ME_UP_MODELS)?.trim()
+        return executeGeminiJsonRequest(
+            apiKey = apiKey,
+            prompt = sb.toString(),
+            expectJson = false,
+            models = CATCH_ME_UP_MODELS
+        )?.trim()
     }
 
     private fun executeGeminiJsonRequest(
@@ -556,7 +946,7 @@ ${messages.joinToString("\n") { "- $it" }}
                 "generationConfig",
                 JSONObject().apply {
                     put("temperature", 0.3)
-                    put("maxOutputTokens", if (expectJson) 1400 else 350)
+                    put("maxOutputTokens", if (expectJson) 1600 else 380)
                     if (expectJson) {
                         put("responseMimeType", "application/json")
                     }
