@@ -148,6 +148,8 @@ class PlayerActivity : FragmentActivity() {
     internal var ivsPlayer: Player? = null
     private lateinit var tvVodManager: TvVodManager
     private val vodSummaryManager = TvVodSummaryManager()
+    private var catchMeUpJob: Job? = null
+    private val catchMeUpHideRunnable = Runnable { hideCatchMeUpOverlay() }
 
     private val isPipMode: Boolean
         get() = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.N && isInPictureInPictureMode
@@ -2465,6 +2467,7 @@ class PlayerActivity : FragmentActivity() {
         return listOf(
             binding.btnHudPlayPause,
             binding.btnHudChatToggle,
+            binding.btnHudAiSummary,
             binding.btnHudGoLive,
             binding.btnHudVods,
             binding.btnHudOptions
@@ -2545,6 +2548,13 @@ class PlayerActivity : FragmentActivity() {
             if (wantVisible) showChat() else hideChat()
             refreshHudStateAndTimeline()
             resetHideTimer()
+        }
+        binding.btnHudAiSummary.setOnClickListener {
+            if (tvVodManager.isVodMode) {
+                showVodChaptersSidebar()
+            } else {
+                showCatchMeUpDialog()
+            }
         }
         binding.btnHudGoLive.setOnClickListener {
             hideAllOverlays()
@@ -4557,6 +4567,10 @@ class PlayerActivity : FragmentActivity() {
                 hideAllOverlays()
             }
             MenuState.INFO, MenuState.NONE -> {
+                if (binding.catchMeUpOverlay.visibility == View.VISIBLE) {
+                    hideCatchMeUpOverlay()
+                    return
+                }
                 if (pendingLiveDvrScrubTargetMs != null) {
                     hideHandler.removeCallbacks(liveDvrCommitRunnable)
                     pendingLiveDvrScrubTargetMs = null
@@ -6542,6 +6556,9 @@ class PlayerActivity : FragmentActivity() {
         binding.imgHudChatToggle.setImageResource(if (isChatVisible) R.drawable.ic_chat else R.drawable.ic_eye_off)
         binding.txtHudChatToggle.text = getString(if (isChatVisible) R.string.tv_hud_chat_on else R.string.tv_hud_chat_off)
 
+        // 2b. AI Catch Up (Live) / Chapters (VOD) Pill
+        binding.txtHudAiSummary.text = getString(if (tvVodManager.isVodMode) R.string.tv_hud_chapters else R.string.tv_hud_catch_up)
+
         // 3. Go Live Pill (visible whenever watching a VOD or rewound in Live DVR)
         val showGoLive = tvVodManager.isVodMode || isInLiveDvrMode
         val wasGoLiveFocused = binding.btnHudGoLive.hasFocus()
@@ -6774,6 +6791,7 @@ class PlayerActivity : FragmentActivity() {
         if (result.overview.isNotBlank()) {
             items.add(SelectionItem("overview_info", "📝 ${result.overview}"))
         }
+        items.add(SelectionItem("catch_me_up_now", "✨ Catch Me Up (Last 5 Min)"))
         val currentPosMs = ivsPlayer?.position?.coerceAtLeast(0L) ?: 0L
         val activeChapterIdx = result.chapters.indexOfLast { it.offsetMs <= currentPosMs + 15_000L }
 
@@ -6817,6 +6835,9 @@ class PlayerActivity : FragmentActivity() {
             initialFocusId = focusId
         ) { selected ->
             when {
+                selected.id == "catch_me_up_now" -> {
+                    showCatchMeUpDialog()
+                }
                 selected.id == "refresh_chapters" -> {
                     vodSummaryManager.clearCacheFor(cacheKey)
                     showVodChaptersSidebar(forceRefresh = true)
@@ -6860,9 +6881,14 @@ class PlayerActivity : FragmentActivity() {
         }
 
         hideAllOverlays()
-        Toast.makeText(this, "Summarizing last 5 minutes of chat...", Toast.LENGTH_SHORT).show()
+        showCatchMeUpOverlay(
+            title = "✨ Catch Me Up — $channelName",
+            body = "Summarizing the last 5 minutes...",
+            autoHideMs = 0L
+        )
 
-        lifecycleScope.launch {
+        catchMeUpJob?.cancel()
+        catchMeUpJob = lifecycleScope.launch {
             var numericChannelId = if (isVod) {
                 tvVodManager.currentVodChannelId.takeIf { it > 0L } ?: (channel?.id?.toLongOrNull() ?: 0L)
             } else {
@@ -6897,24 +6923,76 @@ class PlayerActivity : FragmentActivity() {
             )
             if (isFinishing || isDestroyed) return@launch
 
-            val sourceTag = if (result.usedCaptions) " (Captions + Chat)" else ""
+            val sourceTag = if (result.usedCaptions) " • Captions + Chat" else ""
             val title = if (result.poweredByAi) {
                 "✨ Catch Me Up — $channelName$sourceTag"
             } else {
                 "💬 Recent Activity — $channelName$sourceTag"
             }
-            android.app.AlertDialog.Builder(this@PlayerActivity)
-                .setTitle(title)
-                .setMessage(result.summaryText)
-                .setPositiveButton("Got it", null)
-                .apply {
-                    if (isVod) {
-                        setNeutralButton("VOD Chapters") { _, _ ->
-                            showVodChaptersSidebar()
-                        }
-                    }
-                }
-                .show()
+            showCatchMeUpOverlay(
+                title = title,
+                body = result.summaryText,
+                autoHideMs = 16_000L
+            )
+        }
+    }
+
+    private fun showCatchMeUpOverlay(title: String, body: String, autoHideMs: Long) {
+        hideHandler.removeCallbacks(catchMeUpHideRunnable)
+        val density = resources.displayMetrics.density
+
+        // Auto-dock on the opposite horizontal side of chat so it never blocks chat or center video
+        val chatOnLeft = prefs.tvChatOverlayMode && (
+            (prefs.tvChatOverlayCompactHeight && prefs.tvChatCornerXPct < 50f) ||
+                (!prefs.tvChatOverlayCompactHeight && prefs.tvChatOverlaySide == "left")
+            )
+        val lp = (binding.catchMeUpOverlay.layoutParams as? FrameLayout.LayoutParams)
+            ?: FrameLayout.LayoutParams((340f * density).toInt(), ViewGroup.LayoutParams.WRAP_CONTENT)
+        lp.gravity = Gravity.TOP or (if (chatOnLeft) Gravity.END else Gravity.START)
+        binding.catchMeUpOverlay.layoutParams = lp
+
+        binding.catchMeUpOverlay.background = GradientDrawable().apply {
+            setColor(Color.argb(208, 10, 13, 18))
+            cornerRadius = 14f * density
+            setStroke((1f * density).toInt(), 0x6653FC18)
+        }
+        binding.catchMeUpTitle.text = title
+        binding.catchMeUpBody.text = body
+
+        val alreadyVisible = binding.catchMeUpOverlay.visibility == View.VISIBLE && binding.catchMeUpOverlay.alpha > 0.9f
+        binding.catchMeUpOverlay.animate().cancel()
+        binding.catchMeUpOverlay.visibility = View.VISIBLE
+        if (!alreadyVisible && prefs.animationsEnabled) {
+            binding.catchMeUpOverlay.alpha = 0f
+            binding.catchMeUpOverlay.translationY = -12f * density
+            binding.catchMeUpOverlay.animate()
+                .alpha(1f)
+                .translationY(0f)
+                .setDuration(200)
+                .start()
+        } else {
+            binding.catchMeUpOverlay.alpha = 1f
+            binding.catchMeUpOverlay.translationY = 0f
+        }
+
+        if (autoHideMs > 0L) {
+            hideHandler.postDelayed(catchMeUpHideRunnable, autoHideMs)
+        }
+    }
+
+    private fun hideCatchMeUpOverlay() {
+        hideHandler.removeCallbacks(catchMeUpHideRunnable)
+        catchMeUpJob?.cancel()
+        if (binding.catchMeUpOverlay.visibility != View.VISIBLE) return
+        binding.catchMeUpOverlay.animate().cancel()
+        if (prefs.animationsEnabled) {
+            binding.catchMeUpOverlay.animate()
+                .alpha(0f)
+                .setDuration(180)
+                .withEndAction { binding.catchMeUpOverlay.visibility = View.GONE }
+                .start()
+        } else {
+            binding.catchMeUpOverlay.visibility = View.GONE
         }
     }
 
