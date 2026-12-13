@@ -144,13 +144,18 @@ data class StreamPlaybackResponse(
     @SerializedName("video_session") val videoSession: StreamVideoSessionInfo?,
     @SerializedName("data") val errorData: StreamPlaybackErrorData?
 ) {
-    fun resolvedVodOrDvrUrl(): String? {
-        return playbackUrl?.vod?.takeIf { it.isNotBlank() }
-            ?: playbackUrl?.dvr?.takeIf { it.isNotBlank() }
+    fun resolvedVodOrDvrUrl(preferDvr: Boolean = false): String? {
+        return if (preferDvr) {
+            playbackUrl?.dvr?.takeIf { it.isNotBlank() }
+                ?: playbackUrl?.vod?.takeIf { it.isNotBlank() }
+        } else {
+            playbackUrl?.vod?.takeIf { it.isNotBlank() }
+                ?: playbackUrl?.dvr?.takeIf { it.isNotBlank() }
+        }
     }
 
-    fun toChannelVideo(requestedId: String): ChannelVideo {
-        val m3u8 = resolvedVodOrDvrUrl()
+    fun toChannelVideo(requestedId: String, preferDvr: Boolean = false): ChannelVideo {
+        val m3u8 = resolvedVodOrDvrUrl(preferDvr)
         val vidUuid = videoSession?.videoId?.takeIf { it.isNotBlank() } ?: requestedId
         val numericId = WebChannelVideoItem.deriveStableNumericId(vidUuid)
         val durMs = videoSession?.videoDurationSeconds?.takeIf { it > 0L }?.let { it * 1000L }

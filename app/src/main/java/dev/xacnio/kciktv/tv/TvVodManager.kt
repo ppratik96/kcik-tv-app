@@ -630,9 +630,10 @@ class TvVodManager(
         if (duration <= 0L) return
 
         val stepMs = when {
-            repeatCount >= 20 -> 120_000L // ±2m on sustained hold
-            repeatCount >= 10 -> 60_000L  // ±1m
-            repeatCount >= 4 -> 30_000L   // ±30s
+            repeatCount >= 50 -> 600_000L // ±10m on long hold
+            repeatCount >= 30 -> 300_000L // ±5m
+            repeatCount >= 15 -> 60_000L  // ±1m
+            repeatCount >= 5 -> 30_000L   // ±30s
             else -> 10_000L               // ±10s tap
         }
 
@@ -654,6 +655,34 @@ class TvVodManager(
             isPlaying = player.state == Player.State.PLAYING,
             scrubPreviewPosMs = targetPos,
             scrubDeltaMs = targetPos - scrubBasePositionMs
+        )
+
+        mainHandler.removeCallbacks(commitScrubRunnable)
+        mainHandler.postDelayed(commitScrubRunnable, SCRUB_COMMIT_DELAY_MS)
+    }
+
+    /**
+     * Jumps directly to a percentage of the VOD (0%, 10%, ..., 90%) via TV remote number keys.
+     */
+    fun seekToPercent(percent: Int) {
+        if (!isVodMode) return
+        val player = activity.ivsPlayer ?: return
+        val duration = player.duration.takeIf { it > 0L } ?: (currentVideo?.duration ?: 0L)
+        if (duration <= 0L) return
+
+        val clampedPct = percent.coerceIn(0, 90)
+        val currentPos = player.position.coerceAtLeast(0L)
+        scrubBasePositionMs = currentPos
+        val targetPos = (duration * clampedPct / 100L).coerceIn(0L, (duration - 1_000L).coerceAtLeast(0L))
+        pendingScrubTargetMs = targetPos
+
+        activity.onVodSeekbarUpdated(
+            positionMs = currentPos,
+            durationMs = duration,
+            bufferedMs = player.bufferedPosition.coerceAtLeast(0L),
+            isPlaying = player.state == Player.State.PLAYING,
+            scrubPreviewPosMs = targetPos,
+            scrubDeltaMs = targetPos - currentPos
         )
 
         mainHandler.removeCallbacks(commitScrubRunnable)

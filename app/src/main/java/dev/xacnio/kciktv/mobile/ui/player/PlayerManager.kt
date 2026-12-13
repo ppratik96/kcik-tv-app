@@ -800,8 +800,16 @@ class PlayerManager(
                             val videos = repository.getChannelVideos(channel.slug).getOrNull()
                             val matched = videos?.find { it.id == lsId }
                             Log.d(TAG, "Rewind matched video: ${matched?.uuid} (lsId: $lsId)")
-                            activity.dvrPlaybackUrl = matched?.source
-                            activity.dvrVideoUuid = matched?.video?.uuid ?: matched?.uuid
+                            val dvrUuid = matched?.video?.uuid ?: matched?.uuid
+                            activity.dvrPlaybackUrl = matched?.source?.takeIf { it.isNotBlank() }
+                                ?: dvrUuid?.let {
+                                    repository.getVideoPlaybackUrl(
+                                        videoId = it,
+                                        preferDvr = true,
+                                        authToken = prefs.authToken
+                                    ).getOrNull()
+                                }
+                            activity.dvrVideoUuid = dvrUuid
                             if (activity.dvrPlaybackUrl != null) {
                                 activity.runOnUiThread {
                                     // Trigger immediate UI update to show seekbar

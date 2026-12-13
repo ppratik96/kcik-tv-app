@@ -4447,10 +4447,18 @@ class PlayerActivity : FragmentActivity() {
                 previousChannel()
                 return true
             }
-            // Numeric keys (0-9)
+            // Numeric keys (0-9): jump to 0%-90% during VOD playback, or channel zap in live mode
             in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9 -> {
                 val digit = keyCode - KeyEvent.KEYCODE_0
-                handleChannelNumberInput(digit)
+                if (tvVodManager.isVodMode &&
+                    (currentState == MenuState.NONE || currentState == MenuState.INFO || currentState == MenuState.QUICK_MENU)
+                ) {
+                    showInfoOverlay()
+                    tvVodManager.seekToPercent(digit * 10)
+                    resetHideTimer()
+                } else {
+                    handleChannelNumberInput(digit)
+                }
                 return true
             }
             KeyEvent.KEYCODE_NUMPAD_0, KeyEvent.KEYCODE_NUMPAD_1, KeyEvent.KEYCODE_NUMPAD_2,
@@ -4458,7 +4466,15 @@ class PlayerActivity : FragmentActivity() {
             KeyEvent.KEYCODE_NUMPAD_6, KeyEvent.KEYCODE_NUMPAD_7, KeyEvent.KEYCODE_NUMPAD_8,
             KeyEvent.KEYCODE_NUMPAD_9 -> {
                 val digit = keyCode - KeyEvent.KEYCODE_NUMPAD_0
-                handleChannelNumberInput(digit)
+                if (tvVodManager.isVodMode &&
+                    (currentState == MenuState.NONE || currentState == MenuState.INFO || currentState == MenuState.QUICK_MENU)
+                ) {
+                    showInfoOverlay()
+                    tvVodManager.seekToPercent(digit * 10)
+                    resetHideTimer()
+                } else {
+                    handleChannelNumberInput(digit)
+                }
                 return true
             }
 
@@ -6149,10 +6165,17 @@ class PlayerActivity : FragmentActivity() {
                 (lsId != null && (v.id == lsId || v.liveStreamId == lsId)) || v.isLive == true
             } ?: return null
 
-            if (!matched.source.isNullOrBlank()) {
-                matched.source
+            val directSource = matched.source?.takeIf {
+                it.isNotBlank() && !it.contains("manifest.m3u8?init=")
+            }
+            if (directSource != null) {
+                directSource
             } else if (!matched.uuid.isNullOrBlank()) {
-                repository.getVideo(matched.uuid!!, prefs.authToken).getOrNull()?.source
+                repository.getVideoPlaybackUrl(
+                    videoId = matched.uuid!!,
+                    preferDvr = true,
+                    authToken = prefs.authToken
+                ).getOrNull()
             } else {
                 null
             }
@@ -6308,9 +6331,10 @@ class PlayerActivity : FragmentActivity() {
         }
 
         val stepMs = when {
-            repeatCount >= 20 -> 120_000L
-            repeatCount >= 10 -> 60_000L
-            repeatCount >= 4 -> 30_000L
+            repeatCount >= 50 -> 600_000L
+            repeatCount >= 30 -> 300_000L
+            repeatCount >= 15 -> 60_000L
+            repeatCount >= 5 -> 30_000L
             else -> 10_000L
         }
 

@@ -80,21 +80,39 @@ class ChannelRepository {
     ): Result<List<dev.xacnio.kciktv.shared.data.model.ListChannelVideo>> = withContext(Dispatchers.IO) {
         val cleanSlug = slug.trim().lowercase()
         try {
-            // Primary path: Kick's current web.kick.com/api/v1/channels/{channelId}/videos endpoint
-            if (!dev.xacnio.kciktv.shared.data.mock.MockConfig.enabled) {
-                val resolvedChannelId = channelIdHint?.takeIf { it > 0L }
-                    ?: slugToChannelIdCache[cleanSlug]
-                    ?: try {
-                        val chResp = channelService.getChannel(cleanSlug)
-                        chResp.body()?.id?.takeIf { it > 0L }?.also { cid ->
-                            slugToChannelIdCache[cleanSlug] = cid
-                        }
-                    } catch (e: Exception) {
-                        null
-                    }
+            // Keep the legacy list as the base so numeric livestream IDs and metadata stay intact
+            // for mobile live rewind (videos.find { it.id == lsId }), then overlay fresh UUIDv7 IDs
+            // and per-broadcast thumbnails from web.kick.com/api/v1/channels/{channelId}/videos.
+            val legacyResp = try {
+                channelService.getChannelVideos(cleanSlug)
+            } catch (e: Exception) {
+                null
+            }
+            val legacyVideos = if (legacyResp != null && legacyResp.isSuccessful) {
+                legacyResp.body()
+            } else {
+                null
+            }
 
+            if (!legacyVideos.isNullOrEmpty()) {
+                val enriched = if (!dev.xacnio.kciktv.shared.data.mock.MockConfig.enabled) {
+                    withCurrentVideoIds(legacyVideos, cleanSlug, channelIdHint)
+                } else {
+                    legacyVideos
+                }
+                val sorted = enriched.sortedByDescending { v ->
+                    val ts = dev.xacnio.kciktv.shared.util.DateParseUtils.parseIsoDateWithMs(
+                        v.startTime ?: v.createdAt ?: v.video?.createdAt
+                    )
+                    if (ts > 0L) ts else v.id
+                }
+                return@withContext Result.success(sorted)
+            }
+
+            // Fallback: web.kick.com/api/v1/channels/{channelId}/videos when legacy list is unavailable or empty
+            if (!dev.xacnio.kciktv.shared.data.mock.MockConfig.enabled) {
+                val resolvedChannelId = resolveChannelIdForSlug(cleanSlug, channelIdHint)
                 if (resolvedChannelId != null && resolvedChannelId > 0L) {
-                    slugToChannelIdCache[cleanSlug] = resolvedChannelId
                     val v1Resp = liveStreamsService.getWebChannelVideos(resolvedChannelId)
                     val v1Items = v1Resp.body()?.data
                     if (v1Resp.isSuccessful && v1Items != null) {
@@ -109,18 +127,118 @@ class ChannelRepository {
                 }
             }
 
-            // Fallback (mock mode or if v1 temporarily unavailable)
-            val response = channelService.getChannelVideos(cleanSlug)
-            if (response.isSuccessful && response.body() != null) {
-                val sorted = response.body()!!.sortedByDescending { v ->
-                    val ts = dev.xacnio.kciktv.shared.util.DateParseUtils.parseIsoDateWithMs(
-                        v.startTime ?: v.createdAt ?: v.video?.createdAt
-                    )
-                    if (ts > 0L) ts else (v.id)
-                }
-                Result.success(sorted)
+            if (legacyVideos != null) {
+                Result.success(emptyList())
             } else {
-                Result.failure(Exception("API error: ${response.code()}"))
+                Result.failure(Exception("API error: ${legacyResp?.code() ?: "unknown"}"))
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    private suspend fun resolveChannelIdForSlug(cleanSlug: String, channelIdHint: Long? = null): Long? {
+        val id = channelIdHint?.takeIf { it > 0L }
+            ?: slugToChannelIdCache[cleanSlug]
+            ?: try {
+                val chResp = channelService.getChannel(cleanSlug)
+                chResp.body()?.id?.takeIf { it > 0L }
+            } catch (e: Exception) {
+                null
+            }
+        if (id != null && id > 0L) {
+            slugToChannelIdCache[cleanSlug] = id
+        }
+        return id
+    }
+
+    private fun parseVideoStartSeconds(value: String?): Long {
+        if (value.isNullOrBlank()) return 0L
+        return dev.xacnio.kciktv.shared.util.DateParseUtils.parseIsoDate(value) / 1000L
+    }
+
+    /**
+     * Overlays current UUIDv7 video IDs and per-broadcast thumbnails from web.kick.com
+     * onto the legacy list by matching on broadcast start time, preserving numeric livestream IDs.
+     */
+    private suspend fun withCurrentVideoIds(
+        videos: List<dev.xacnio.kciktv.shared.data.model.ListChannelVideo>,
+        cleanSlug: String,
+        channelIdHint: Long?
+    ): List<dev.xacnio.kciktv.shared.data.model.ListChannelVideo> {
+        val channelId = videos.firstNotNullOfOrNull { it.channelId ?: it.channel?.id }
+            ?: resolveChannelIdForSlug(cleanSlug, channelIdHint)
+            ?: return videos
+        slugToChannelIdCache[cleanSlug] = channelId
+
+        val currentByStart = try {
+            val response = liveStreamsService.getWebChannelVideos(channelId)
+            response.body()?.data.orEmpty()
+                .mapNotNull { v ->
+                    val start = parseVideoStartSeconds(v.startTime)
+                    if (v.id.isNullOrBlank() || start == 0L) null else start to v
+                }
+                .toMap()
+        } catch (e: Exception) {
+            Log.w(TAG, "Current video ids unavailable: ${e.message}")
+            return videos
+        }
+        if (currentByStart.isEmpty()) return videos
+
+        return videos.map { item ->
+            val match = currentByStart[parseVideoStartSeconds(item.startTime ?: item.createdAt)]
+                ?: return@map item
+            val detail = item.video
+            val thumb = match.thumbnail?.src?.takeIf { it.isNotBlank() }
+            item.copy(
+                video = if (detail != null && !match.id.isNullOrBlank()) {
+                    detail.copy(uuid = match.id)
+                } else {
+                    detail
+                },
+                thumbnail = thumb?.let {
+                    dev.xacnio.kciktv.shared.data.model.VideoThumbnail(
+                        src = it,
+                        srcset = match.thumbnail.srcSet
+                    )
+                } ?: item.thumbnail
+            )
+        }
+    }
+
+    /**
+     * Resolves a playable signed HLS manifest for a video UUID. For a stream that is still live,
+     * [preferDvr] returns its DVR archive (`playback_url.dvr`) instead of `playback_url.vod`.
+     */
+    suspend fun getVideoPlaybackUrl(
+        videoId: String,
+        preferDvr: Boolean = false,
+        authToken: String? = null
+    ): Result<String> = withContext(Dispatchers.IO) {
+        val cleanId = videoId.trim()
+        try {
+            val bearer = authToken?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                if (it.startsWith("Bearer ", ignoreCase = true)) it else "Bearer $it"
+            }
+
+            var playbackResp = liveStreamsService.getStreamPlayback(videoId = cleanId, token = bearer)
+            var body = playbackResp.body()
+            var resolvedUrl = body?.resolvedVodOrDvrUrl(preferDvr)
+
+            if (bearer != null && (!playbackResp.isSuccessful || resolvedUrl.isNullOrBlank())) {
+                val anonResp = liveStreamsService.getStreamPlayback(videoId = cleanId, token = null)
+                if (anonResp.isSuccessful && !anonResp.body()?.resolvedVodOrDvrUrl(preferDvr).isNullOrBlank()) {
+                    playbackResp = anonResp
+                    body = anonResp.body()
+                    resolvedUrl = body?.resolvedVodOrDvrUrl(preferDvr)
+                }
+            }
+
+            if (playbackResp.isSuccessful && !resolvedUrl.isNullOrBlank()) {
+                Result.success(resolvedUrl)
+            } else {
+                val apiErrDetail = body?.errorData?.details ?: body?.errorData?.type
+                Result.failure(Exception(apiErrDetail ?: "Playback API error: ${playbackResp.code()}"))
             }
         } catch (e: Exception) {
             Result.failure(e)
@@ -129,7 +247,8 @@ class ChannelRepository {
 
     suspend fun getVideo(
         id: String,
-        authToken: String? = null
+        authToken: String? = null,
+        preferDvr: Boolean = false
     ): Result<dev.xacnio.kciktv.shared.data.model.ChannelVideo> = withContext(Dispatchers.IO) {
         val cleanId = id.trim()
         try {
@@ -140,20 +259,20 @@ class ChannelRepository {
 
                 var playbackResp = liveStreamsService.getStreamPlayback(videoId = cleanId, token = bearer)
                 var body = playbackResp.body()
-                var resolvedUrl = body?.resolvedVodOrDvrUrl()
+                var resolvedUrl = body?.resolvedVodOrDvrUrl(preferDvr)
 
                 // If auth token was rejected or didn't yield a URL on a public VOD, retry anonymously
                 if (bearer != null && (!playbackResp.isSuccessful || resolvedUrl.isNullOrBlank())) {
                     val anonResp = liveStreamsService.getStreamPlayback(videoId = cleanId, token = null)
-                    if (anonResp.isSuccessful && !anonResp.body()?.resolvedVodOrDvrUrl().isNullOrBlank()) {
+                    if (anonResp.isSuccessful && !anonResp.body()?.resolvedVodOrDvrUrl(preferDvr).isNullOrBlank()) {
                         playbackResp = anonResp
                         body = anonResp.body()
-                        resolvedUrl = body?.resolvedVodOrDvrUrl()
+                        resolvedUrl = body?.resolvedVodOrDvrUrl(preferDvr)
                     }
                 }
 
                 if (playbackResp.isSuccessful && body != null && !resolvedUrl.isNullOrBlank()) {
-                    return@withContext Result.success(body.toChannelVideo(cleanId))
+                    return@withContext Result.success(body.toChannelVideo(cleanId, preferDvr))
                 }
 
                 val apiErrDetail = body?.errorData?.details ?: body?.errorData?.type
