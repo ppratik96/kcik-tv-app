@@ -2823,16 +2823,9 @@ class PlayerActivity : FragmentActivity() {
                     allChannels.clear()
                     allChannels.addAll(filtered)
                     
-                    // Prefer the first live non-mature channel (especially in Following where offline channels trail live ones)
-                    val firstLiveNonMature = allChannels.indexOfFirst { it.isLive && (!it.isMature || isMatureAcceptedForSession) }
+                    // Prefer the first live channel (in Following, offline channels trail live ones)
                     val firstLiveAny = allChannels.indexOfFirst { it.isLive }
-                    val firstNonMature = allChannels.indexOfFirst { !it.isMature }
-                    currentChannelIndex = when {
-                        firstLiveNonMature != -1 -> firstLiveNonMature
-                        firstLiveAny != -1 -> firstLiveAny
-                        !isMatureAcceptedForSession && firstNonMature != -1 -> firstNonMature
-                        else -> 0
-                    }
+                    currentChannelIndex = if (firstLiveAny != -1) firstLiveAny else 0
                     
                     channelSidebarAdapter?.replaceChannels(allChannels, currentChannelIndex, nextCursor != null)
                     if (!tvVodManager.isVodMode) {
@@ -2929,14 +2922,6 @@ class PlayerActivity : FragmentActivity() {
         
         if (allChannels.isEmpty()) return
         val channel = allChannels[currentChannelIndex]
-
-        // Mature Content Check (before starting refresh timers or playback)
-        if (channel.isMature && !isMatureAcceptedForSession) {
-            refreshHandler.removeCallbacks(activeChannelRefreshRunnable)
-            updateChannelUI(channel)
-            showMatureWarning()
-            return
-        }
 
         // Reset refresh timer
         refreshHandler.removeCallbacks(activeChannelRefreshRunnable)
@@ -4714,9 +4699,8 @@ class PlayerActivity : FragmentActivity() {
                             binding.channelNumber.text = String.format("%02d", currentChannelIndex + 1)
                         }
                     } else {
-                        // Find first safe channel (non-mature)
-                        val safeIndex = allChannels.indexOfFirst { !it.isMature }
-                        currentChannelIndex = if (safeIndex != -1) safeIndex else 0
+                        val firstLive = allChannels.indexOfFirst { it.isLive }
+                        currentChannelIndex = if (firstLive != -1) firstLive else 0
                         
                         if (allChannels.isNotEmpty() && !tvVodManager.isVodMode) {
                             playCurrentChannel()
