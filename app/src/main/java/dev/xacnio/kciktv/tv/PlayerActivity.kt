@@ -214,6 +214,7 @@ class PlayerActivity : FragmentActivity() {
     private var lastSidebarBackCloseMs: Long = 0L
     private var lastHandledBackUptimeMs: Long = 0L
     private var leftViaHomeOnTv: Boolean = false
+    private var isHudShowing: Boolean = false
     private val liveDvrCommitRunnable = Runnable { commitPendingLiveDvrScrub() }
     private val hudTickerRunnable = object : Runnable {
         override fun run() {
@@ -3145,15 +3146,19 @@ class PlayerActivity : FragmentActivity() {
     private fun showInfoOverlay() {
         if (currentState == MenuState.MATURE_WARNING) return
         hideHandler.removeCallbacks(hideRunnable)
-        
-        val isAlreadyVisible = binding.channelInfoOverlay.visibility == View.VISIBLE && binding.channelInfoOverlay.translationY == 0f
 
         // Don't close sidebar/drawer for info overlay, they can coexist
         val isMenuOpen = currentState == MenuState.SIDEBAR || currentState == MenuState.DRAWER
         if (!isMenuOpen && currentState != MenuState.INFO && currentState != MenuState.QUICK_MENU) {
             hideAllOverlays()
         }
-        
+
+        val wasShowing = isHudShowing && binding.channelInfoOverlay.visibility == View.VISIBLE
+        isHudShowing = true
+
+        // Cancel any in-flight hide or slide animation so stale end-actions never hide the HUD
+        binding.channelInfoOverlay.animate().cancel()
+
         // In passive/timeline mode (INFO), keep focus off the bottom pills so Left/Right scrubs and OK plays/pauses
         binding.channelInfoOverlay.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
         if (!isMenuOpen) {
@@ -3166,18 +3171,29 @@ class PlayerActivity : FragmentActivity() {
         refreshHudStateAndTimeline()
         hideHandler.removeCallbacks(hudTickerRunnable)
         hideHandler.postDelayed(hudTickerRunnable, 500L)
-        
-        if (isAlreadyVisible) {
-            binding.channelInfoOverlay.animate().cancel()
-            binding.channelInfoOverlay.translationY = 0f
-            binding.channelInfoOverlay.alpha = 1f
+
+        if (wasShowing) {
+            // Already visible or mid-slide-in: never slam back to 180dp; finish smoothly to 0f
+            if (binding.channelInfoOverlay.translationY != 0f || binding.channelInfoOverlay.alpha != 1f) {
+                if (prefs.animationsEnabled) {
+                    binding.channelInfoOverlay.animate()
+                        .translationY(0f)
+                        .alpha(1f)
+                        .setDuration(140)
+                        .setInterpolator(android.view.animation.DecelerateInterpolator())
+                        .start()
+                } else {
+                    binding.channelInfoOverlay.translationY = 0f
+                    binding.channelInfoOverlay.alpha = 1f
+                }
+            }
         } else if (prefs.animationsEnabled) {
             binding.channelInfoOverlay.translationY = 180.toPx()
             binding.channelInfoOverlay.alpha = 0f
             binding.channelInfoOverlay.animate()
                 .translationY(0f)
                 .alpha(1f)
-                .setDuration(280)
+                .setDuration(240)
                 .setInterpolator(android.view.animation.DecelerateInterpolator())
                 .withStartAction {
                     uptimeHandler.removeCallbacks(uptimeRunnable)
@@ -3190,7 +3206,7 @@ class PlayerActivity : FragmentActivity() {
             uptimeHandler.removeCallbacks(uptimeRunnable)
             uptimeHandler.post(uptimeRunnable)
         }
-        
+
         if (!isMenuOpen) {
             currentState = MenuState.INFO
         }
@@ -3203,10 +3219,13 @@ class PlayerActivity : FragmentActivity() {
 
     private fun showQuickMenu(preferredFocus: View? = null) {
         hideHandler.removeCallbacks(hideRunnable)
-        val wasHudAlreadyVisible = binding.channelInfoOverlay.visibility == View.VISIBLE && binding.channelInfoOverlay.translationY == 0f
         if (currentState != MenuState.INFO && currentState != MenuState.QUICK_MENU && currentState != MenuState.QUALITY) {
             hideAllOverlays()
         }
+
+        val wasShowing = isHudShowing && binding.channelInfoOverlay.visibility == View.VISIBLE
+        isHudShowing = true
+        binding.channelInfoOverlay.animate().cancel()
 
         binding.quickMenuOverlay.visibility = View.GONE
         binding.qualityPopup.visibility = View.GONE
@@ -3229,8 +3248,7 @@ class PlayerActivity : FragmentActivity() {
             ?: binding.btnHudPlayPause.takeIf { it.visibility == View.VISIBLE }
             ?: visibleButtons.firstOrNull()
 
-        if (wasHudAlreadyVisible) {
-            binding.channelInfoOverlay.animate().cancel()
+        if (wasShowing) {
             binding.channelInfoOverlay.translationY = 0f
             binding.channelInfoOverlay.alpha = 1f
             targetButton?.requestFocus()
@@ -3240,10 +3258,12 @@ class PlayerActivity : FragmentActivity() {
             binding.channelInfoOverlay.animate()
                 .translationY(0f)
                 .alpha(1f)
-                .setDuration(260)
+                .setDuration(240)
                 .setInterpolator(android.view.animation.DecelerateInterpolator())
                 .withEndAction {
-                    targetButton?.requestFocus()
+                    if (isHudShowing) {
+                        targetButton?.requestFocus()
+                    }
                 }
                 .start()
         } else {
@@ -3467,14 +3487,26 @@ class PlayerActivity : FragmentActivity() {
         binding.tagScrollView.scrollTo(0, 0)
         
         val animDuration = 250L
+        isHudShowing = false
         if (prefs.animationsEnabled) {
             binding.menuScrim.animate().alpha(0f).setDuration(animDuration).withEndAction { binding.menuScrim.visibility = View.GONE }.start()
             
             if (binding.sidebarMenu.visibility == View.VISIBLE) 
                 binding.sidebarMenu.animate().translationX(-400f).alpha(0f).setDuration(animDuration).withEndAction { binding.sidebarMenu.visibility = View.GONE }.start()
             
-            if (binding.channelInfoOverlay.visibility == View.VISIBLE)
-                 binding.channelInfoOverlay.animate().translationY(200.toPx()).alpha(0f).setDuration(animDuration).withEndAction { binding.channelInfoOverlay.visibility = View.GONE }.start()
+            if (binding.channelInfoOverlay.visibility == View.VISIBLE) {
+                binding.channelInfoOverlay.animate().cancel()
+                binding.channelInfoOverlay.animate()
+                    .translationY(200.toPx())
+                    .alpha(0f)
+                    .setDuration(animDuration)
+                    .withEndAction {
+                        if (!isHudShowing) {
+                            binding.channelInfoOverlay.visibility = View.GONE
+                        }
+                    }
+                    .start()
+            }
             
             if (binding.quickMenuOverlay.visibility == View.VISIBLE)
                  binding.quickMenuOverlay.animate().translationY(50f).alpha(0f).setDuration(animDuration).withEndAction { binding.quickMenuOverlay.visibility = View.GONE }.start()
@@ -4381,7 +4413,9 @@ class PlayerActivity : FragmentActivity() {
             }
             KeyEvent.KEYCODE_DPAD_RIGHT -> {
                 if (currentState == MenuState.NONE || currentState == MenuState.INFO) {
-                    showInfoOverlay()
+                    if (currentState == MenuState.NONE || !isHudShowing) {
+                        showInfoOverlay()
+                    }
                     scrubUnifiedBy(+1, event?.repeatCount ?: 0)
                     resetHideTimer()
                     return true
@@ -4397,7 +4431,9 @@ class PlayerActivity : FragmentActivity() {
             }
             KeyEvent.KEYCODE_DPAD_LEFT -> {
                 if (currentState == MenuState.NONE || currentState == MenuState.INFO) {
-                    showInfoOverlay()
+                    if (currentState == MenuState.NONE || !isHudShowing) {
+                        showInfoOverlay()
+                    }
                     scrubUnifiedBy(-1, event?.repeatCount ?: 0)
                     resetHideTimer()
                     return true
