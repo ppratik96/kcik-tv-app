@@ -2838,8 +2838,7 @@ class PlayerActivity : FragmentActivity() {
                     if (!tvVodManager.isVodMode) {
                         val anyLive = firstLiveAny != -1
                         if (anyLive) {
-                            playCurrentChannel(useZapDelay = false)
-                            showInfoOverlay()
+                            playCurrentChannel(useZapDelay = false, showInfo = true)
                         } else {
                             // All channels in Following are currently offline: update background info and open full Main Menu + Following list
                             playCurrentChannel(useZapDelay = false, showInfo = false)
@@ -2920,10 +2919,6 @@ class PlayerActivity : FragmentActivity() {
             resetRetryCount()
         }
         
-        // Reset refresh timer
-        refreshHandler.removeCallbacks(activeChannelRefreshRunnable)
-        refreshHandler.postDelayed(activeChannelRefreshRunnable, 30000L)
-        
         // Update selection in sidebar
         channelSidebarAdapter?.setCurrentIndex(currentChannelIndex)
         
@@ -2935,11 +2930,17 @@ class PlayerActivity : FragmentActivity() {
         if (allChannels.isEmpty()) return
         val channel = allChannels[currentChannelIndex]
 
-        // Mature Content Check
+        // Mature Content Check (before starting refresh timers or playback)
         if (channel.isMature && !isMatureAcceptedForSession) {
+            refreshHandler.removeCallbacks(activeChannelRefreshRunnable)
+            updateChannelUI(channel)
             showMatureWarning()
             return
         }
+
+        // Reset refresh timer
+        refreshHandler.removeCallbacks(activeChannelRefreshRunnable)
+        refreshHandler.postDelayed(activeChannelRefreshRunnable, 30000L)
         
         ivsPlayer?.pause()
         // RESET VIDEO VIEW IMMEDIATELY (Prevent frozen frame)
@@ -3157,6 +3158,7 @@ class PlayerActivity : FragmentActivity() {
     }
 
     private fun showInfoOverlay() {
+        if (currentState == MenuState.MATURE_WARNING) return
         hideHandler.removeCallbacks(hideRunnable)
         
         val isAlreadyVisible = binding.channelInfoOverlay.visibility == View.VISIBLE && binding.channelInfoOverlay.translationY == 0f
@@ -3447,8 +3449,7 @@ class PlayerActivity : FragmentActivity() {
         
         binding.btnMatureExit.setOnClickListener {
             hideAllOverlays()
-            // Optionally: go to previous channel or just stay on black screen
-            // Staying on black screen is safer.
+            openMainMenuAndChannels()
         }
     }
 
