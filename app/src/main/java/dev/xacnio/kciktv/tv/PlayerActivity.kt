@@ -201,6 +201,10 @@ class PlayerActivity : FragmentActivity() {
     private var currentListMode = ListMode.FOLLOWING
 
     // Live DVR & Unified Smart-TV HUD State
+    // Amazon IVS SDK treats seekTo(0L) on live/DVR HLS playlists (without EXT-X-ENDLIST)
+    // as a sentinel for "jump to live edge" (HlsSource::getLiveSequenceNumber).
+    // Seeking to >=250ms bypasses that sentinel, selects segment #0, and displays as 00:00.
+    private val liveDvrMinSeekMs: Long = 250L
     private var liveRealTimePlaybackUrl: String? = null
     private var liveDvrSourceUrl: String? = null
     private var liveDvrResolvedAtMs: Long = 0L
@@ -208,6 +212,8 @@ class PlayerActivity : FragmentActivity() {
     private var isInLiveDvrMode: Boolean = false
     private var pendingLiveDvrInitialRewindMs: Long = 0L
     private var pendingLiveDvrTargetPosMs: Long? = null
+    private var pendingLiveDvrVerifyTargetMs: Long? = null
+    private var liveDvrVerifyRetries: Int = 0
     private var lastLiveDvrPositionMs: Long = 0L
     private var isUserDraggingHudSeekBar: Boolean = false
     private var liveDvrScrubBasePosMs: Long = 0L
@@ -219,6 +225,7 @@ class PlayerActivity : FragmentActivity() {
     private var leftViaHomeOnTv: Boolean = false
     private var isHudShowing: Boolean = false
     private val liveDvrCommitRunnable = Runnable { commitPendingLiveDvrScrub() }
+    private val liveDvrVerifySeekRunnable = Runnable { verifyLiveDvrSeekPosition() }
     private val hudTickerRunnable = object : Runnable {
         override fun run() {
             if (binding.channelInfoOverlay.visibility == View.VISIBLE) {
@@ -2346,11 +2353,12 @@ class PlayerActivity : FragmentActivity() {
         }
         
         if (event.contains("StreamerIsLive")) {
-            if (tvVodManager.isVodMode) return
+            if (tvVodManager.isVodMode || isInLiveDvrMode) return
             Log.d("PlayerActivity", "Received StreamerIsLive event! Refreshing channel to start playback...")
             stopRecoveryPolling() // Event is better than polling
             // Small delay to ensure HLS playlist is fully ready on server after event
             hideHandler.postDelayed({
+                if (tvVodManager.isVodMode || isInLiveDvrMode) return@postDelayed
                 if (allChannels.isNotEmpty() && currentChannelIndex in allChannels.indices) {
                     val channel = allChannels[currentChannelIndex]
                     // Update local state so playCurrentChannel doesn't return early
@@ -2755,6 +2763,10 @@ class PlayerActivity : FragmentActivity() {
                     binding.loadingThumbnailView.visibility = View.GONE
                     binding.offlineBannerView.visibility = View.GONE
                     applyPendingLiveDvrInitialSeekIfReady()
+                    if (isInLiveDvrMode && pendingLiveDvrVerifyTargetMs != null) {
+                        hideHandler.removeCallbacks(liveDvrVerifySeekRunnable)
+                        hideHandler.postDelayed(liveDvrVerifySeekRunnable, 400L)
+                    }
                     
                     // Check Mobile Data Limit
                     checkAndApplyTrafficLimits(isMobileDataActive())
@@ -2799,11 +2811,18 @@ class PlayerActivity : FragmentActivity() {
                     } else if (isInLiveDvrMode) {
                         val dur = ivsPlayer?.duration ?: 0L
                         val pos = ivsPlayer?.position ?: lastLiveDvrPositionMs
-                        if (dur > 30_000L && dur - pos <= 30_000L) {
+                        val pendingTarget = pendingLiveDvrTargetPosMs ?: pendingLiveDvrVerifyTargetMs
+                        if (pendingTarget != null || pendingLiveDvrInitialRewindMs > 0L) {
+                            // DVR ended at live edge before our initial seek settled — reload directly at requested target
+                            val retryTarget = pendingTarget?.coerceAtLeast(liveDvrMinSeekMs)
+                            val retryRewind = if (retryTarget != null) 0L else pendingLiveDvrInitialRewindMs
+                            liveDvrSourceUrl = null
+                            enterLiveDvrAndRewind(initialRewindMs = retryRewind, explicitTargetPosMs = retryTarget)
+                        } else if (dur > 30_000L && dur - pos <= 30_000L) {
                             returnFromLiveDvrToLive()
                         } else {
                             // DVR archive ended while behind live (e.g. manifest window refresh): reload DVR at current position
-                            val resumeAt = pos.coerceAtLeast(0L)
+                            val resumeAt = pos.coerceAtLeast(liveDvrMinSeekMs)
                             liveDvrSourceUrl = null
                             enterLiveDvrAndRewind(initialRewindMs = 0L, explicitTargetPosMs = resumeAt)
                         }
@@ -2891,7 +2910,14 @@ class PlayerActivity : FragmentActivity() {
                 }
             }
             override fun onRebuffering() {}
-            override fun onSeekCompleted(position: Long) {}
+            override fun onSeekCompleted(position: Long) {
+                if (isInLiveDvrMode && pendingLiveDvrVerifyTargetMs != null) {
+                    verifyLiveDvrSeekPosition(position)
+                }
+                if (binding.channelInfoOverlay.visibility == View.VISIBLE) {
+                    refreshHudStateAndTimeline()
+                }
+            }
             override fun onVideoSizeChanged(width: Int, height: Int) {}
             override fun onAnalyticsEvent(name: String, properties: String) {}
         })
@@ -4545,6 +4571,7 @@ class PlayerActivity : FragmentActivity() {
                 }
             }
             KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
+                if ((event?.repeatCount ?: 0) > 0) return true
                 if (currentState == MenuState.NONE || currentState == MenuState.INFO) {
                     toggleUnifiedPlayPause()
                     showInfoOverlay()
@@ -4847,7 +4874,7 @@ class PlayerActivity : FragmentActivity() {
                         val firstLive = allChannels.indexOfFirst { it.isLive }
                         currentChannelIndex = if (firstLive != -1) firstLive else 0
                         
-                        if (allChannels.isNotEmpty() && !tvVodManager.isVodMode) {
+                        if (allChannels.isNotEmpty() && !tvVodManager.isVodMode && !isInLiveDvrMode) {
                             playCurrentChannel()
                         }
                     }
@@ -4932,6 +4959,7 @@ class PlayerActivity : FragmentActivity() {
             retryCount++
             showError(getString(R.string.stream_error_retrying, retryCount, 3))
             val resumePos = pendingLiveDvrTargetPosMs
+                ?: pendingLiveDvrVerifyTargetMs
                 ?: pendingLiveDvrScrubTargetMs
                 ?: ivsPlayer?.position?.takeIf { it > 0L }
                 ?: lastLiveDvrPositionMs
@@ -4939,7 +4967,7 @@ class PlayerActivity : FragmentActivity() {
                 if (isInLiveDvrMode && !tvVodManager.isVodMode) {
                     liveDvrSourceUrl = null
                     liveDvrResolvedAtMs = 0L
-                    enterLiveDvrAndRewind(initialRewindMs = 0L, explicitTargetPosMs = resumePos.coerceAtLeast(0L))
+                    enterLiveDvrAndRewind(initialRewindMs = 0L, explicitTargetPosMs = resumePos.coerceAtLeast(liveDvrMinSeekMs))
                 }
             }, retryDelayMs)
             return
@@ -5821,6 +5849,7 @@ class PlayerActivity : FragmentActivity() {
         chatConnectJob?.cancel()
         liveDvrPrefetchJob?.cancel()
         hideHandler.removeCallbacks(liveDvrCommitRunnable)
+        hideHandler.removeCallbacks(liveDvrVerifySeekRunnable)
         chatWebSocket?.unsubscribeFromChat()
         lastSubscribedSlug = null
         mockChatSource?.stop()
@@ -5829,6 +5858,8 @@ class PlayerActivity : FragmentActivity() {
         isInLiveDvrMode = false
         pendingLiveDvrInitialRewindMs = 0L
         pendingLiveDvrTargetPosMs = null
+        pendingLiveDvrVerifyTargetMs = null
+        liveDvrVerifyRetries = 0
         lastLiveDvrPositionMs = 0L
         pendingLiveDvrScrubTargetMs = null
         livePausedAtEpochMs = 0L
@@ -6274,6 +6305,7 @@ class PlayerActivity : FragmentActivity() {
         liveDvrPrefetchJob?.cancel()
         liveDvrPrefetchJob = null
         hideHandler.removeCallbacks(liveDvrCommitRunnable)
+        hideHandler.removeCallbacks(liveDvrVerifySeekRunnable)
         if (tvVodManager.isLiveDvrChatSyncActive) {
             tvVodManager.stopLiveDvrChatSync()
         }
@@ -6283,6 +6315,8 @@ class PlayerActivity : FragmentActivity() {
         isInLiveDvrMode = false
         pendingLiveDvrInitialRewindMs = 0L
         pendingLiveDvrTargetPosMs = null
+        pendingLiveDvrVerifyTargetMs = null
+        liveDvrVerifyRetries = 0
         lastLiveDvrPositionMs = 0L
         liveDvrScrubBasePosMs = 0L
         pendingLiveDvrScrubTargetMs = null
@@ -6347,28 +6381,37 @@ class PlayerActivity : FragmentActivity() {
         if (explicitTarget == null && rewindMs <= 0L) return
 
         val player = ivsPlayer ?: return
+        val dvrUrl = liveDvrSourceUrl
+        val loadedPath = player.path
+        if (!dvrUrl.isNullOrBlank() && !loadedPath.isNullOrBlank() && loadedPath != dvrUrl) {
+            // Ignore stale READY/PLAYING events emitted by the previous live stream before DVR loads
+            return
+        }
         val dur = player.duration
         if (dur <= 0L) return
 
         pendingLiveDvrTargetPosMs = null
         pendingLiveDvrInitialRewindMs = 0L
 
-        val maxSeek = (dur - 1_000L).coerceAtLeast(0L)
+        val maxSeek = (dur - 1_000L).coerceAtLeast(liveDvrMinSeekMs)
         val targetPos = if (explicitTarget != null) {
-            explicitTarget.coerceIn(0L, maxSeek)
+            explicitTarget.coerceIn(liveDvrMinSeekMs, maxSeek)
         } else {
-            (dur - rewindMs).coerceIn(0L, maxSeek)
+            (dur - rewindMs).coerceIn(liveDvrMinSeekMs, maxSeek)
         }
         lastLiveDvrPositionMs = targetPos
+        pendingLiveDvrVerifyTargetMs = targetPos
+        liveDvrVerifyRetries = 0
         try {
             player.seekTo(targetPos)
             player.playbackRate = currentPlaybackSpeed
         } catch (e: Exception) {
             Log.w(TAG, "Initial Live DVR seek failed: ${e.message}")
         }
+        hideHandler.removeCallbacks(liveDvrVerifySeekRunnable)
+        hideHandler.postDelayed(liveDvrVerifySeekRunnable, 500L)
 
         val channel = allChannels.getOrNull(currentChannelIndex)
-        val dvrUrl = liveDvrSourceUrl
         if (channel != null && !dvrUrl.isNullOrBlank()) {
             tvVodManager.startLiveDvrChatSync(
                 channel = channel,
@@ -6378,6 +6421,47 @@ class PlayerActivity : FragmentActivity() {
             )
         }
         refreshHudStateAndTimeline()
+    }
+
+    private fun verifyLiveDvrSeekPosition(reportedPosMs: Long? = null) {
+        if (!isInLiveDvrMode || tvVodManager.isVodMode) {
+            pendingLiveDvrVerifyTargetMs = null
+            liveDvrVerifyRetries = 0
+            return
+        }
+        val expected = pendingLiveDvrVerifyTargetMs ?: return
+        val player = ivsPlayer ?: return
+        if (reportedPosMs == null && player.state != Player.State.PLAYING) {
+            return
+        }
+        val dur = player.duration
+        val actualPos = (reportedPosMs ?: player.position).coerceAtLeast(0L)
+        if (dur > 60_000L && abs(actualPos - expected) > 30_000L && liveDvrVerifyRetries < 2) {
+            liveDvrVerifyRetries++
+            val maxSeek = (dur - 1_000L).coerceAtLeast(liveDvrMinSeekMs)
+            val retryTarget = expected.coerceIn(liveDvrMinSeekMs, maxSeek)
+            Log.w(
+                TAG,
+                "Live DVR drifted after seek (actual=$actualPos ms, expected=$expected ms); retrying seek #$liveDvrVerifyRetries to $retryTarget ms"
+            )
+            lastLiveDvrPositionMs = retryTarget
+            try {
+                player.seekTo(retryTarget)
+                if (player.state != Player.State.PLAYING) {
+                    player.play()
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Live DVR verify re-seek failed: ${e.message}")
+            }
+            hideHandler.removeCallbacks(liveDvrVerifySeekRunnable)
+            hideHandler.postDelayed(liveDvrVerifySeekRunnable, 600L)
+            return
+        }
+        pendingLiveDvrVerifyTargetMs = null
+        liveDvrVerifyRetries = 0
+        if (binding.channelInfoOverlay.visibility == View.VISIBLE) {
+            refreshHudStateAndTimeline()
+        }
     }
 
     private fun enterLiveDvrAndRewind(initialRewindMs: Long, explicitTargetPosMs: Long? = null) {
@@ -6394,9 +6478,19 @@ class PlayerActivity : FragmentActivity() {
             it.isNotBlank() && (!it.contains("manifest.m3u8?init=") || !isSignedManifestExpired)
         }
         if (!cachedDvrUrl.isNullOrBlank()) {
+            // Pause the previous live stream BEFORE flagging pending Live DVR state so a stale
+            // READY callback from pause() cannot prematurely consume pendingLiveDvrTargetPosMs.
+            try {
+                ivsPlayer?.pause()
+            } catch (_: Exception) {}
+
+            hideHandler.removeCallbacks(liveDvrCommitRunnable)
+            hideHandler.removeCallbacks(liveDvrVerifySeekRunnable)
             isInLiveDvrMode = true
-            pendingLiveDvrTargetPosMs = explicitTargetPosMs?.coerceAtLeast(0L)
+            pendingLiveDvrTargetPosMs = explicitTargetPosMs?.coerceAtLeast(liveDvrMinSeekMs)
             pendingLiveDvrInitialRewindMs = clampedRewind
+            pendingLiveDvrVerifyTargetMs = null
+            liveDvrVerifyRetries = 0
             pendingLiveDvrScrubTargetMs = null
             livePausedAtEpochMs = 0L
 
@@ -6406,7 +6500,6 @@ class PlayerActivity : FragmentActivity() {
             lastSubscribedSlug = null
 
             try {
-                ivsPlayer?.pause()
                 ivsPlayer?.setLiveLowLatencyEnabled(false)
                 ivsPlayer?.setRebufferToLive(false)
                 ivsPlayer?.playbackRate = currentPlaybackSpeed
@@ -6446,18 +6539,23 @@ class PlayerActivity : FragmentActivity() {
         if (!isInLiveDvrMode || tvVodManager.isVodMode) return
         val player = ivsPlayer ?: return
         val dur = player.duration
+        val safeTarget = targetPositionMs.coerceAtLeast(liveDvrMinSeekMs)
         if (dur <= 0L) {
-            pendingLiveDvrTargetPosMs = targetPositionMs.coerceAtLeast(0L)
+            pendingLiveDvrTargetPosMs = safeTarget
             pendingLiveDvrInitialRewindMs = 0L
             return
         }
         hideHandler.removeCallbacks(liveDvrCommitRunnable)
+        hideHandler.removeCallbacks(liveDvrVerifySeekRunnable)
         pendingLiveDvrScrubTargetMs = null
         pendingLiveDvrTargetPosMs = null
         pendingLiveDvrInitialRewindMs = 0L
 
-        val clamped = targetPositionMs.coerceIn(0L, (dur - 1_000L).coerceAtLeast(0L))
+        val maxSeek = (dur - 1_000L).coerceAtLeast(liveDvrMinSeekMs)
+        val clamped = safeTarget.coerceIn(liveDvrMinSeekMs, maxSeek)
         lastLiveDvrPositionMs = clamped
+        pendingLiveDvrVerifyTargetMs = clamped
+        liveDvrVerifyRetries = 0
         try {
             player.seekTo(clamped)
             if (player.state != Player.State.PLAYING) {
@@ -6466,6 +6564,7 @@ class PlayerActivity : FragmentActivity() {
         } catch (e: Exception) {
             Log.w(TAG, "seekLiveDvrToPositionMs failed: ${e.message}")
         }
+        hideHandler.postDelayed(liveDvrVerifySeekRunnable, 500L)
         tvVodManager.onLiveDvrSeeked(clamped)
         refreshHudStateAndTimeline()
     }
@@ -6476,7 +6575,7 @@ class PlayerActivity : FragmentActivity() {
         val dur = player.duration
         val clampedPct = percent.coerceIn(0, 90)
         if (clampedPct == 0) {
-            seekLiveDvrToPositionMs(0L)
+            seekLiveDvrToPositionMs(liveDvrMinSeekMs)
             return
         }
         if (dur <= 0L) return
@@ -6561,7 +6660,7 @@ class PlayerActivity : FragmentActivity() {
         // Still buffering initial DVR switch — accumulate additional rewind/forward steps
         if (pendingLiveDvrInitialRewindMs > 0L || pendingLiveDvrTargetPosMs != null) {
             if (pendingLiveDvrTargetPosMs != null) {
-                pendingLiveDvrTargetPosMs = (pendingLiveDvrTargetPosMs!! + directionSign * stepMs).coerceAtLeast(0L)
+                pendingLiveDvrTargetPosMs = (pendingLiveDvrTargetPosMs!! + directionSign * stepMs).coerceAtLeast(liveDvrMinSeekMs)
             } else {
                 pendingLiveDvrInitialRewindMs = (pendingLiveDvrInitialRewindMs - directionSign * stepMs).coerceAtLeast(5_000L)
             }
@@ -6572,6 +6671,11 @@ class PlayerActivity : FragmentActivity() {
         val player = ivsPlayer ?: return
         val dur = player.duration
         if (dur <= 0L) return
+
+        // User initiated a manual scrub — cancel any prior initial-seek verification
+        hideHandler.removeCallbacks(liveDvrVerifySeekRunnable)
+        pendingLiveDvrVerifyTargetMs = null
+        liveDvrVerifyRetries = 0
 
         val currentPos = player.position.coerceAtLeast(0L)
         val basePos = if (pendingLiveDvrScrubTargetMs == null) {
@@ -6592,7 +6696,10 @@ class PlayerActivity : FragmentActivity() {
     private fun commitPendingLiveDvrScrub() {
         val targetPos = pendingLiveDvrScrubTargetMs ?: return
         hideHandler.removeCallbacks(liveDvrCommitRunnable)
+        hideHandler.removeCallbacks(liveDvrVerifySeekRunnable)
         pendingLiveDvrScrubTargetMs = null
+        pendingLiveDvrVerifyTargetMs = null
+        liveDvrVerifyRetries = 0
 
         if (!isInLiveDvrMode || tvVodManager.isVodMode) return
         val player = ivsPlayer ?: return
@@ -6605,7 +6712,8 @@ class PlayerActivity : FragmentActivity() {
             return
         }
 
-        val clamped = if (dur > 0L) targetPos.coerceIn(0L, (dur - 1_000L).coerceAtLeast(0L)) else targetPos.coerceAtLeast(0L)
+        val maxSeek = (dur - 1_000L).coerceAtLeast(liveDvrMinSeekMs)
+        val clamped = if (dur > 0L) targetPos.coerceIn(liveDvrMinSeekMs, maxSeek) else targetPos.coerceAtLeast(liveDvrMinSeekMs)
         lastLiveDvrPositionMs = clamped
         try {
             player.seekTo(clamped)
@@ -6626,9 +6734,12 @@ class PlayerActivity : FragmentActivity() {
             return
         }
         hideHandler.removeCallbacks(liveDvrCommitRunnable)
+        hideHandler.removeCallbacks(liveDvrVerifySeekRunnable)
         pendingLiveDvrScrubTargetMs = null
         pendingLiveDvrInitialRewindMs = 0L
         pendingLiveDvrTargetPosMs = null
+        pendingLiveDvrVerifyTargetMs = null
+        liveDvrVerifyRetries = 0
         lastLiveDvrPositionMs = 0L
         livePausedAtEpochMs = 0L
         currentPlaybackSpeed = 1.0f
@@ -6766,7 +6877,8 @@ class PlayerActivity : FragmentActivity() {
                     binding.hudTimelineSeekBar.progress = prog
                     binding.hudTimelineSeekBar.secondaryProgress = buf
                 } else {
-                    binding.hudTimelineSeekBar.progress = if (pendingLiveDvrTargetPosMs == 0L) 0 else 950
+                    val pendingTarget = pendingLiveDvrTargetPosMs
+                    binding.hudTimelineSeekBar.progress = if (pendingTarget != null && pendingTarget <= liveDvrMinSeekMs) 0 else 950
                     binding.hudTimelineSeekBar.secondaryProgress = 1000
                 }
             }

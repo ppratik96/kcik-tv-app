@@ -646,7 +646,8 @@ class TvVodManager(
             pendingScrubTargetMs!!
         }
 
-        val targetPos = (basePos + directionSign * stepMs).coerceIn(0L, (duration - 1000L).coerceAtLeast(0L))
+        val minSeek = if (currentVideo?.isLive == true) 250L else 0L
+        val targetPos = (basePos + directionSign * stepMs).coerceIn(minSeek, (duration - 1000L).coerceAtLeast(minSeek))
         pendingScrubTargetMs = targetPos
 
         activity.onVodSeekbarUpdated(
@@ -674,7 +675,8 @@ class TvVodManager(
         val clampedPct = percent.coerceIn(0, 90)
         val currentPos = player.position.coerceAtLeast(0L)
         scrubBasePositionMs = currentPos
-        val targetPos = (duration * clampedPct / 100L).coerceIn(0L, (duration - 1_000L).coerceAtLeast(0L))
+        val minSeek = if (currentVideo?.isLive == true) 250L else 0L
+        val targetPos = (duration * clampedPct / 100L).coerceIn(minSeek, (duration - 1_000L).coerceAtLeast(minSeek))
         pendingScrubTargetMs = targetPos
 
         activity.onVodSeekbarUpdated(
@@ -694,10 +696,11 @@ class TvVodManager(
         if (!isVodMode) return
         val player = activity.ivsPlayer ?: return
         val duration = player.duration.takeIf { it > 0L } ?: (currentVideo?.duration ?: 0L)
+        val minSeek = if (currentVideo?.isLive == true) 250L else 0L
         val clamped = if (duration > 0L) {
-            targetPositionMs.coerceIn(0L, (duration - 2_000L).coerceAtLeast(0L))
+            targetPositionMs.coerceIn(minSeek, (duration - 2_000L).coerceAtLeast(minSeek))
         } else {
-            targetPositionMs.coerceAtLeast(0L)
+            targetPositionMs.coerceAtLeast(minSeek)
         }
         mainHandler.removeCallbacks(commitScrubRunnable)
         pendingScrubTargetMs = null
@@ -728,8 +731,10 @@ class TvVodManager(
 
         val player = activity.ivsPlayer ?: return
         val duration = player.duration.takeIf { it > 0L } ?: (currentVideo?.duration ?: 0L)
+        val minSeek = if (currentVideo?.isLive == true) 250L else 0L
+        val safeTarget = targetPos.coerceAtLeast(minSeek)
         try {
-            player.seekTo(targetPos)
+            player.seekTo(safeTarget)
             if (player.state != Player.State.PLAYING) {
                 player.play()
             }

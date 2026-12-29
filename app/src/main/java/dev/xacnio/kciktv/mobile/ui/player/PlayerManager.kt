@@ -146,7 +146,7 @@ class PlayerManager(
                             ivsPlayer?.let { player ->
                                 val duration = player.duration
                                 if (duration > 0) {
-                                    val targetPosition = (duration - 10000).coerceAtLeast(0)
+                                    val targetPosition = (duration - 10000).coerceAtLeast(LiveDvrManager.LIVE_DVR_MIN_SEEK_MS)
                                     Log.d(TAG, "Seeking to 10s before live edge: $targetPosition ms")
                                     player.seekTo(targetPosition)
                                     shouldSeekToLiveEdge = false

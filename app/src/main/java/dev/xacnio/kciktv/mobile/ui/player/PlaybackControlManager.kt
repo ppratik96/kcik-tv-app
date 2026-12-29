@@ -190,15 +190,17 @@ class PlaybackControlManager(
                 if (isDvrActive) {
                     activity.playerManager.ivsPlayer?.let { player ->
                         val duration = player.duration
+                        val minSeek = LiveDvrManager.LIVE_DVR_MIN_SEEK_MS
                         val seekPos = when {
-                            progress == 0 -> 0L
+                            progress == 0 -> minSeek
                             duration > 0L -> (duration * progress) / 1000L
                             else -> {
                                 val start = activity.playbackStatusManager.streamCreatedAtMillis
-                                if (start != null) ((System.currentTimeMillis() - start).coerceAtLeast(0L) * progress) / 1000L else 0L
+                                if (start != null) ((System.currentTimeMillis() - start).coerceAtLeast(0L) * progress) / 1000L else minSeek
                             }
                         }
-                        val clamped = if (duration > 0L) seekPos.coerceIn(0L, (duration - 1_000L).coerceAtLeast(0L)) else seekPos.coerceAtLeast(0L)
+                        val maxSeek = (duration - 1_000L).coerceAtLeast(minSeek)
+                        val clamped = if (duration > 0L) seekPos.coerceIn(minSeek, maxSeek) else seekPos.coerceAtLeast(minSeek)
                         player.seekTo(clamped)
                     }
                 }

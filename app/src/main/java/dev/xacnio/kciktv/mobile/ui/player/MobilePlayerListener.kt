@@ -79,7 +79,7 @@ class MobilePlayerListener(private val activity: MobilePlayerActivity) : Player.
                                     if (url != null) {
                                         try {
                                             activity.ivsPlayer?.load(android.net.Uri.parse(url))
-                                            val resumePos = (playPos - 2000).coerceAtLeast(0)
+                                            val resumePos = (playPos - 2000).coerceAtLeast(LiveDvrManager.LIVE_DVR_MIN_SEEK_MS)
                                             activity.ivsPlayer?.seekTo(resumePos)
                                             activity.ivsPlayer?.play()
                                         } catch (e: Exception) {

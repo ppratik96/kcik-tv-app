@@ -26,6 +26,13 @@ class LiveDvrManager(
     private val activity: MobilePlayerActivity,
     private val repository: ChannelRepository
 ) {
+    companion object {
+        // Amazon IVS SDK treats seekTo(0L) on live/DVR HLS playlists (no EXT-X-ENDLIST)
+        // as a sentinel for "jump to live edge" (HlsSource::getLiveSequenceNumber).
+        // Seeking to 250ms bypasses that sentinel, selects segment #0, and displays as 00:00.
+        const val LIVE_DVR_MIN_SEEK_MS = 250L
+    }
+
     private val mainHandler = Handler(Looper.getMainLooper())
     private var rewindAccumulator = 0
     
@@ -34,7 +41,7 @@ class LiveDvrManager(
         if (activity.ivsPlayer != null) {
             val seekAmount = rewindAccumulator * 1000L
             val currentPos = activity.ivsPlayer?.position ?: 0L
-            val targetPos = (currentPos - seekAmount).coerceAtLeast(0)
+            val targetPos = (currentPos - seekAmount).coerceAtLeast(LIVE_DVR_MIN_SEEK_MS)
             
             activity.ivsPlayer?.seekTo(targetPos)
         }
@@ -250,13 +257,18 @@ class LiveDvrManager(
 
     private fun applyPendingSeekIfReady() {
         val player = activity.ivsPlayer ?: return
+        val dvrUrl = activity.dvrPlaybackUrl
+        val loadedPath = player.path
+        if (!dvrUrl.isNullOrBlank() && !loadedPath.isNullOrBlank() && loadedPath != dvrUrl) {
+            return
+        }
         val duration = player.duration
         if (duration <= 0L) return
 
         // Handle Rewind Button Logic (DVR Switch)
         if (pendingRewindSeconds > 0) {
             activity.shouldSeekToLiveEdge = false
-            val seekPos = (duration - (pendingRewindSeconds * 1000L)).coerceAtLeast(0L)
+            val seekPos = (duration - (pendingRewindSeconds * 1000L)).coerceAtLeast(LIVE_DVR_MIN_SEEK_MS)
             player.seekTo(seekPos)
             pendingRewindSeconds = 0
             pendingSeekPosition = null
@@ -273,8 +285,8 @@ class LiveDvrManager(
 
         if (targetPos != null) {
             activity.shouldSeekToLiveEdge = false
-            val maxSeek = (duration - 1_000L).coerceAtLeast(0L)
-            val clamped = targetPos.coerceIn(0L, maxSeek)
+            val maxSeek = (duration - 1_000L).coerceAtLeast(LIVE_DVR_MIN_SEEK_MS)
+            val clamped = targetPos.coerceIn(LIVE_DVR_MIN_SEEK_MS, maxSeek)
             Log.d("LiveDvrManager", "Applying pending DVR seek: target=$clamped ms (duration=$duration ms)")
             player.seekTo(clamped)
             pendingSeekPosition = null
