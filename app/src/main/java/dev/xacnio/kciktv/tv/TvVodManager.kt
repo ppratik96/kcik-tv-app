@@ -357,6 +357,7 @@ class TvVodManager(
                     if (gen != syncGeneration.get() || !isVodMode) return@withContext
                     activity.ivsPlayer?.apply {
                         pause()
+                        setLiveLowLatencyEnabled(false)
                         setRebufferToLive(false)
                         playbackRate = 1.0f
                         setAutoQualityMode(true)

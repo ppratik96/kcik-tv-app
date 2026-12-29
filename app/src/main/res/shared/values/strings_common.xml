@@ -26,6 +26,7 @@
     <string name="tv_hud_play" translatable="false">Play</string>
     <string name="tv_hud_chat_on" translatable="false">Chat: On</string>
     <string name="tv_hud_chat_off" translatable="false">Chat: Off</string>
+    <string name="tv_hud_go_start" translatable="false">Go Start</string>
     <string name="tv_hud_go_live" translatable="false">Go Live</string>
     <string name="tv_hud_speed_default" translatable="false">1.0x Speed</string>
     <string name="tv_hud_quality" translatable="false">Quality</string>

@@ -42,7 +42,18 @@ class LiveDvrManager(
     }
 
     private var pendingSeekPosition: Long? = null
+    private var pendingSeekPercentage: Int? = null
     private var pendingRewindSeconds: Int = 0
+
+    fun hasPendingSeek(): Boolean {
+        return pendingSeekPosition != null || pendingSeekPercentage != null || pendingRewindSeconds > 0
+    }
+
+    fun clearPendingSeek() {
+        pendingSeekPosition = null
+        pendingSeekPercentage = null
+        pendingRewindSeconds = 0
+    }
 
     fun handleRewindRequest(seekPercentage: Int? = null, seekPositionMs: Long? = null) {
         val vodManager = activity.vodManager
@@ -54,37 +65,44 @@ class LiveDvrManager(
         val isLiveMode = currentMode == VodManager.PlaybackMode.LIVE
         
         if (seekPositionMs != null) {
-             pendingSeekPosition = seekPositionMs
+            pendingSeekPosition = seekPositionMs.coerceAtLeast(0L)
+            pendingSeekPercentage = null
+            pendingRewindSeconds = 0
         } else if (seekPercentage != null) {
-             // Backward compatibility or percentage based fallback
-             val start = activity.playbackStatusManager.streamCreatedAtMillis
-             if (start != null) {
-                 val now = System.currentTimeMillis()
-                 val total = now - start
-                 pendingSeekPosition = (total * seekPercentage) / 100
-             }
+            val clampedPct = seekPercentage.coerceIn(0, 100)
+            pendingSeekPercentage = clampedPct
+            pendingRewindSeconds = 0
+            val start = activity.playbackStatusManager.streamCreatedAtMillis
+            if (start != null) {
+                val total = (System.currentTimeMillis() - start).coerceAtLeast(0L)
+                pendingSeekPosition = (total * clampedPct) / 100L
+            } else {
+                pendingSeekPosition = null
+            }
         }
         
-        Log.d("LiveDvrManager", "Rewind Request: isLiveMode=$isLiveMode, dvrPlaybackUrl=${dvrPlaybackUrl != null}, currentStreamUrl=$currentStreamUrl")
+        Log.d("LiveDvrManager", "Rewind Request: isLiveMode=$isLiveMode, dvrPlaybackUrl=${dvrPlaybackUrl != null}, seekPos=$seekPositionMs, seekPct=$seekPercentage")
 
         // If we have a DVR URL but are not using it yet, switch first.
         if (isLiveMode && dvrPlaybackUrl != null && currentStreamUrl != dvrPlaybackUrl) {
             // If triggered by button (null percentage and null pos), queue a 20s rewind (safer buffer)
             if (seekPercentage == null && seekPositionMs == null) {
                 pendingRewindSeconds = 20
+                pendingSeekPosition = null
+                pendingSeekPercentage = null
             }
-            // ... (switch logic same as before)
             Toast.makeText(activity, activity.getString(R.string.dvr_mode_activating), Toast.LENGTH_SHORT).show()
             
             // Switch to DVR URL
             activity.currentStreamUrl = dvrPlaybackUrl
             
-            // Update SeekToLiveEdge flag safely via activity property (handles null check internally)
-            activity.shouldSeekToLiveEdge = true
+            // Never seek to live edge when we have an explicit rewind or seek target (e.g. 0:00)
+            activity.shouldSeekToLiveEdge = !hasPendingSeek()
             activity.currentDvrTitle = activity.currentChannel?.title ?: activity.binding.infoStreamTitle.text.toString()
 
             try {
-                // Disable Low Latency for DVR to allow larger buffer
+                // Disable Low Latency & RebufferToLive for DVR so IVS stays at the requested seek position
+                activity.ivsPlayer?.setLiveLowLatencyEnabled(false)
                 activity.ivsPlayer?.setRebufferToLive(false)
                 activity.ivsPlayer?.load(android.net.Uri.parse(dvrPlaybackUrl))
                 activity.ivsPlayer?.play()
@@ -99,19 +117,24 @@ class LiveDvrManager(
                 activity.binding.forwardButton.visibility = View.VISIBLE
                 activity.binding.forwardButton.isEnabled = true
                 
-                // activity.startProgressUpdater() // Moved to Listener.onStatePlaying to avoid 0:00 glitch
                 activity.revealOverlay()
                 
             } catch (e: Exception) {
                 Log.e("LiveDvrManager", "Failed to load DVR url", e)
                 Toast.makeText(activity, activity.getString(R.string.error_occurred), Toast.LENGTH_SHORT).show()
                 activity.shouldSeekToLiveEdge = false
+                clearPendingSeek()
             }
         } else if (isLiveMode && dvrPlaybackUrl == null) {
             // DVR not available for this stream
+            clearPendingSeek()
             Toast.makeText(activity, activity.getString(R.string.dvr_not_available), Toast.LENGTH_SHORT).show()
+        } else if (seekPositionMs != null || seekPercentage != null) {
+            // Already in DVR mode with an explicit seek target — apply directly
+            applyPendingSeekIfReady()
+            activity.revealOverlay()
         } else {
-            // Already in DVR mode OR normal live mode (try seeking anyway)
+            // Already in DVR mode OR normal live mode (rewind button -10s tap)
             // Accumulate seek time
             rewindAccumulator += 10
             
@@ -131,6 +154,7 @@ class LiveDvrManager(
 
     fun returnToLive() {
         val channel = activity.currentChannel ?: return
+        clearPendingSeek()
         
         Toast.makeText(activity, activity.getString(R.string.returning_to_live), Toast.LENGTH_SHORT).show()
         
@@ -164,6 +188,7 @@ class LiveDvrManager(
                             try {
                                 // Re-enable Low Latency for Live
                                 activity.ivsPlayer?.setRebufferToLive(true)
+                                activity.ivsPlayer?.setLiveLowLatencyEnabled(true)
                                 activity.ivsPlayer?.load(android.net.Uri.parse(freshPlaybackUrl))
                                 activity.ivsPlayer?.play()
                                 
@@ -193,6 +218,8 @@ class LiveDvrManager(
                         if (!channel.playbackUrl.isNullOrEmpty()) {
                             activity.currentStreamUrl = channel.playbackUrl
                             try {
+                                activity.ivsPlayer?.setRebufferToLive(true)
+                                activity.ivsPlayer?.setLiveLowLatencyEnabled(true)
                                 activity.ivsPlayer?.load(android.net.Uri.parse(channel.playbackUrl))
                                 activity.ivsPlayer?.play()
                             } catch (e: Exception) {
@@ -214,29 +241,45 @@ class LiveDvrManager(
     }
 
     fun onPlayerPlaying() {
+        applyPendingSeekIfReady()
+    }
+
+    fun onPlayerReadyOrDurationChanged() {
+        applyPendingSeekIfReady()
+    }
+
+    private fun applyPendingSeekIfReady() {
+        val player = activity.ivsPlayer ?: return
+        val duration = player.duration
+        if (duration <= 0L) return
+
         // Handle Rewind Button Logic (DVR Switch)
         if (pendingRewindSeconds > 0) {
             activity.shouldSeekToLiveEdge = false
-            val duration = activity.ivsPlayer?.duration ?: 0
-            if (duration > 0) {
-                 val seekPos = (duration - (pendingRewindSeconds * 1000)).coerceAtLeast(0)
-                 activity.ivsPlayer?.seekTo(seekPos)
-                 pendingRewindSeconds = 0
-            }
+            val seekPos = (duration - (pendingRewindSeconds * 1000L)).coerceAtLeast(0L)
+            player.seekTo(seekPos)
+            pendingRewindSeconds = 0
             pendingSeekPosition = null
+            pendingSeekPercentage = null
+            mainHandler.postDelayed({ activity.updateSeekBarProgress() }, 200)
             return
         }
 
-        pendingSeekPosition?.let { pos ->
-            // Prevent conflict with "seek to live edge" logic
-            activity.shouldSeekToLiveEdge = false 
-            
-            val duration = activity.ivsPlayer?.duration ?: 0
-            if (duration > 0) {
-                // Should clamp to duration
-                activity.ivsPlayer?.seekTo(pos.coerceAtMost(duration))
-            }
+        val targetPos = when {
+            pendingSeekPosition != null -> pendingSeekPosition!!
+            pendingSeekPercentage != null -> (duration * pendingSeekPercentage!!) / 100L
+            else -> null
+        }
+
+        if (targetPos != null) {
+            activity.shouldSeekToLiveEdge = false
+            val maxSeek = (duration - 1_000L).coerceAtLeast(0L)
+            val clamped = targetPos.coerceIn(0L, maxSeek)
+            Log.d("LiveDvrManager", "Applying pending DVR seek: target=$clamped ms (duration=$duration ms)")
+            player.seekTo(clamped)
             pendingSeekPosition = null
+            pendingSeekPercentage = null
+            mainHandler.postDelayed({ activity.updateSeekBarProgress() }, 200)
         }
     }
 }

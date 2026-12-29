@@ -150,16 +150,9 @@ class PlaybackControlManager(
                              }
                          }
                          isDvrActive -> {
-                             // DVR Mode: Already on DVR URL, seek within buffer
-                             if (createdAt != null) {
-                                 val now = System.currentTimeMillis()
-                                 val totalMs = now - createdAt
-                                 val seekPos = (totalMs * progress) / 1000
-                                 player.seekTo(seekPos.coerceAtMost(duration))
-                             } else if (duration > 0) {
-                                 val seekPos = (duration * progress) / 1000
-                                 player.seekTo(seekPos)
-                             }
+                             // DVR Mode: Preview while dragging and commit once on release to avoid
+                             // spamming IVS with rapid HLS seeks that can snap back to live.
+                             return
                          }
                          else -> {
                              // Live Mode: Don't seek here, wait for DVR transition in onStopTrackingTouch
@@ -173,26 +166,41 @@ class PlaybackControlManager(
                 stopProgressUpdater()
             }
             override fun onStopTrackingTouch(seekBar: SeekBar?) {
+                val progress = seekBar?.progress ?: 0
+                val isDvrActive = !activity.isVodPlaying && activity.dvrPlaybackUrl != null && activity.currentStreamUrl == activity.dvrPlaybackUrl
+
                 // If in Live mode and DVR is available, trigger DVR switch on release
-                val isVodMode = (activity.currentStreamUrl == activity.dvrPlaybackUrl && activity.dvrPlaybackUrl != null) || activity.isVodPlaying
-                if (!isVodMode && activity.dvrPlaybackUrl != null && !activity.isVodPlaying) {
-                    val progress = seekBar?.progress ?: 0
+                if (!isDvrActive && activity.dvrPlaybackUrl != null && !activity.isVodPlaying) {
                     val start = activity.playbackStatusManager.streamCreatedAtMillis
-                    if (start != null) {
-                         val now = System.currentTimeMillis()
-                         val total = now - start
-                         val seekPos = (total * progress) / 1000
-                         // Pass absolute position for accurate switch
-                         activity.liveDvrManager.handleRewindRequest(null, seekPos)
+                    if (progress == 0) {
+                        // Explicitly seek to 0:00 of the DVR archive
+                        activity.liveDvrManager.handleRewindRequest(0, 0L)
+                    } else if (start != null) {
+                        val now = System.currentTimeMillis()
+                        val total = (now - start).coerceAtLeast(0L)
+                        val seekPos = (total * progress) / 1000
+                        activity.liveDvrManager.handleRewindRequest(null, seekPos)
                     } else {
-                         // Convert back to percentage 0-100 logic for fallback if needed, or update dvr manager to handle 1000 scale
-                         // Assuming handleRewindRequest(Int) expects %, we should scale it back or update DvrManager.
-                         // Let's pass null and use seekPos if possible, or scale down.
-                         // But for now, let's just use the seekPos logic above which is better.
-                         // If we MUST use percentage, we scale it.
-                         activity.liveDvrManager.handleRewindRequest(progress / 10) 
+                        activity.liveDvrManager.handleRewindRequest(progress / 10)
                     }
                     return
+                }
+
+                // Already in DVR mode: commit single clean seek to the released position
+                if (isDvrActive) {
+                    activity.playerManager.ivsPlayer?.let { player ->
+                        val duration = player.duration
+                        val seekPos = when {
+                            progress == 0 -> 0L
+                            duration > 0L -> (duration * progress) / 1000L
+                            else -> {
+                                val start = activity.playbackStatusManager.streamCreatedAtMillis
+                                if (start != null) ((System.currentTimeMillis() - start).coerceAtLeast(0L) * progress) / 1000L else 0L
+                            }
+                        }
+                        val clamped = if (duration > 0L) seekPos.coerceIn(0L, (duration - 1_000L).coerceAtLeast(0L)) else seekPos.coerceAtLeast(0L)
+                        player.seekTo(clamped)
+                    }
                 }
 
                 // Delay resuming updater to prevent "jumping back" effect

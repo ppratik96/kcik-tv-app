@@ -570,7 +570,41 @@
                         android:textStyle="bold" />
                 </LinearLayout>
 
-                <!-- Go Live Pill (Shown ONLY in VOD Mode or Live DVR Rewind) -->
+                <!-- Go Start Pill (Shown when watching a Live stream / Live DVR to jump directly to 00:00) -->
+                <LinearLayout
+                    android:id="@+id/btnHudGoStart"
+                    android:layout_width="wrap_content"
+                    android:layout_height="40dp"
+                    android:layout_marginHorizontal="6dp"
+                    android:paddingHorizontal="18dp"
+                    android:orientation="horizontal"
+                    android:gravity="center"
+                    android:background="@drawable/tv_hud_pill_bg"
+                    android:focusable="true"
+                    android:focusableInTouchMode="true"
+                    android:clickable="true"
+                    android:defaultFocusHighlightEnabled="false"
+                    android:visibility="gone">
+
+                    <ImageView
+                        android:id="@+id/imgHudGoStart"
+                        android:layout_width="17dp"
+                        android:layout_height="17dp"
+                        android:src="@drawable/ic_restore"
+                        android:tint="@color/white" />
+
+                    <TextView
+                        android:id="@+id/txtHudGoStart"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="7dp"
+                        android:text="@string/tv_hud_go_start"
+                        android:textColor="@color/white"
+                        android:textSize="13sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
+
+                <!-- Go Live Pill (Shown ONLY when rewound in Live DVR, hidden on VODs) -->
                 <LinearLayout
                     android:id="@+id/btnHudGoLive"
                     android:layout_width="wrap_content"

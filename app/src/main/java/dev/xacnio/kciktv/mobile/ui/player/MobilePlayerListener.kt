@@ -54,13 +54,17 @@ class MobilePlayerListener(private val activity: MobilePlayerActivity) : Player.
                         if (isDvrMode) {
                             // Calculate Real Latency to decide strategy
                             val start = activity.playbackStatusManager.streamCreatedAtMillis
-                            val playPos = activity.ivsPlayer?.position ?: 0
+                            val playPos = activity.ivsPlayer?.position ?: 0L
+                            val duration = activity.ivsPlayer?.duration ?: 0L
                             val now = System.currentTimeMillis()
-                            val realLatency = if (start != null) (now - start) - playPos else 0
+                            val realLatency = when {
+                                duration > 0L -> (duration - playPos).coerceAtLeast(0L)
+                                start != null -> ((now - start) - playPos).coerceAtLeast(0L)
+                                else -> Long.MAX_VALUE
+                            }
                             
-                            // If we are at the edge (latency < 30s), switch to REAL Live Source
-                            // This handles "segment waiting" better by using the Live manifest
-                            if (realLatency < 30000) {
+                            // Only switch to REAL Live Source when actually near the live edge (and past 30s)
+                            if (realLatency < 30_000L && (duration > 30_000L || playPos > 30_000L)) {
                                 Log.d(TAG, "DVR Ended near live edge -> Switching to Live Source")
                                 activity.liveDvrManager.returnToLive()
                             } else {

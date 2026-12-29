@@ -141,8 +141,8 @@ class PlayerManager(
                             updateAudioProcessing()
                         }
 
-                        // If we just loaded DVR, seek to live edge
-                        if (shouldSeekToLiveEdge) {
+                        // If we just loaded DVR without an explicit seek target, seek near live edge
+                        if (shouldSeekToLiveEdge && !activity.liveDvrManager.hasPendingSeek()) {
                             ivsPlayer?.let { player ->
                                 val duration = player.duration
                                 if (duration > 0) {
@@ -453,7 +453,9 @@ class PlayerManager(
             
             ivsPlayer?.addListener(object : Player.Listener() {
                 override fun onStateChanged(state: Player.State) {
-                     if (state == Player.State.PLAYING) {
+                     if (state == Player.State.READY) {
+                         activity.liveDvrManager.onPlayerReadyOrDurationChanged()
+                     } else if (state == Player.State.PLAYING) {
                          binding.root.postDelayed({ updateAudioProcessing() }, 500)
                          // Handle DVR seek if pending
                          activity.liveDvrManager.onPlayerPlaying()
@@ -463,7 +465,11 @@ class PlayerManager(
                      }
                 }
                 override fun onCue(cue: com.amazonaws.ivs.player.Cue) {}
-                override fun onDurationChanged(duration: Long) {}
+                override fun onDurationChanged(duration: Long) {
+                    if (duration > 0L) {
+                        activity.liveDvrManager.onPlayerReadyOrDurationChanged()
+                    }
+                }
                 override fun onError(exception: com.amazonaws.ivs.player.PlayerException) {}
                 override fun onMetadata(type: String, data: ByteBuffer) {}
                 override fun onQualityChanged(quality: Quality) {}
